@@ -1,0 +1,26 @@
+# Lima VM configuration for ZEP-RV32 Linux / Buildroot (musl) / RV32IMAC cross-compilation
+# Provides a native case-sensitive ext4 /work volume for fast Linux 6.x & Buildroot builds.
+vmType: "vz"
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+cpus: 6
+memory: "8GiB"
+disk: "40GiB"
+mounts:
+  - location: "/Users/akira/zeprv"
+    mountPoint: "/workspace/zeprv"
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      mkdir -p /work/build && chmod 777 /work /work/build
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -y
+      apt-get install -y --no-install-recommends \
+        build-essential git curl wget bc bison flex libssl-dev \
+        libncurses-dev device-tree-compiler cpio rsync unzip file \
+        python3 python3-pip gawk patch diffutils perl \
+        gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf

@@ -1,0 +1,132 @@
+# ZEP-RV32 Declarative SoC Address & Interrupt Map
+# Single source of truth for RTL (soc_cfg_pkg.sv), C headers (soc_regs.h), and Linux DTS.
+
+soc:
+  name: zeprv32
+  device: GW1NR-LV9QN88PC6/I5
+  device_name: GW1NR-9C
+  device_version: C
+  xtal_hz: 27000000
+
+axi4_slaves:
+  - name: bootrom
+    idx: 0
+    base: 0x00000000
+    size: 0x00001000
+    cacheable: true
+    readonly: true
+    desc: "4 KB BSRAM BootROM"
+  - name: apb_bridge
+    idx: 1
+    base: 0x02000000
+    size: 0x10000000
+    cacheable: false
+    readonly: false
+    desc: "AXI4-to-APB3 Peripheral Bridge (CLINT, PLIC, MMIO)"
+  - name: flash_xip
+    idx: 2
+    base: 0x20000000
+    size: 0x00400000
+    cacheable: true
+    readonly: true
+    desc: "4 MB P25Q32U SPI Flash 0x3B Dual-Output XIP Window"
+  - name: psram_int
+    idx: 3
+    base: 0x80000000
+    size: 0x00800000
+    cacheable: true
+    readonly: false
+    desc: "8 MB Embedded SiP PSRAM (FB0 + FB1 + Kernel Hot Area)"
+  - name: psram_ext
+    idx: 4
+    base: 0x80800000
+    size: 0x02000000
+    cacheable: true
+    readonly: false
+    desc: "32 MB External 4x ESP-PSRAM64H (2-Rank x 8-bit Dual-QPI)"
+
+apb3_slaves:
+  - name: clint
+    idx: 0
+    base: 0x02000000
+    size: 0x00010000
+    irq: 0
+    desc: "RISC-V CLINT (msip, mtimecmp, mtime)"
+  - name: plic
+    idx: 1
+    base: 0x0C000000
+    size: 0x00400000
+    irq: 0
+    desc: "SiFive-compatible 16-source PLIC (M/S contexts)"
+  - name: uart0
+    idx: 2
+    base: 0x10000000
+    size: 0x00001000
+    irq: 1
+    desc: "BL702 NS16550A UART0 (Console + 3 Mbps Loader)"
+  - name: sys_ctrl
+    idx: 3
+    base: 0x10001000
+    size: 0x00001000
+    irq: 0
+    desc: "System Control (boot_dl_latched, soft reset, RAM/freq info)"
+  - name: gpio
+    idx: 4
+    base: 0x10002000
+    size: 0x00001000
+    irq: 3
+    desc: "32-bit GPIO with edge IRQ (LEDs, S2, Header IO)"
+  - name: adv_timer
+    idx: 5
+    base: 0x10003000
+    size: 0x00001000
+    irq: 4
+    irq_alt: 5
+    desc: "Advanced Timer (32b prescaler, 4-ch PWM/dead-time/cap/cmp)"
+  - name: spi0_xip_ctrl
+    idx: 6
+    base: 0x10004000
+    size: 0x00001000
+    irq: 11
+    desc: "SPI0 Flash Command / 0x3B XIP / 32B Prefetcher Control"
+  - name: spi1_sd
+    idx: 7
+    base: 0x10005000
+    size: 0x00001000
+    irq: 6
+    desc: "Onboard TF Card SPI Controller (Linux mmc_spi)"
+  - name: spi2_lcd
+    idx: 8
+    base: 0x10006000
+    size: 0x00001000
+    irq: 7
+    desc: "1.14in ST7789 IPS 60fps Autonomous ODDR Scanout Controller"
+  - name: dma
+    idx: 9
+    base: 0x10008000
+    size: 0x00001000
+    irq: 8
+    irq_alt: 9
+    desc: "2-Channel AXI4 DMA Engine"
+  - name: disp_ctrl
+    idx: 10
+    base: 0x10009000
+    size: 0x00001000
+    irq: 10
+    desc: "HDMI Scanout Engine Control (FB0 base, mode, VSync IRQ)"
+  - name: psram_ext_ctrl
+    idx: 11
+    base: 0x1000A000
+    size: 0x00001000
+    irq: 0
+    desc: "External 4x ESP-PSRAM64H Speed/Phase/ID Control Registers"
+
+memory_regions:
+  fb0_hdmi_base: 0x807A0000
+  fb0_hdmi_size: 0x00030000
+  fb1_ips_base:  0x807D0000
+  fb1_ips_size:  0x00030000
+  flash_opensbi: 0x20000000
+  flash_uboot:   0x20020000
+  flash_dtb:     0x200A0000
+  flash_xip_img: 0x200C0000

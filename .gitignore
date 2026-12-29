@@ -1,0 +1,11 @@
+# Build & simulation artifacts
+fpga/tangnano9k/build/
+fpga/tangnano9k/ips/_proj/
+sim/out/obj_*/
+*.vcd
+*.fst
+*.o
+*.d
+__pycache__/
+*.pyc
+.DS_Store

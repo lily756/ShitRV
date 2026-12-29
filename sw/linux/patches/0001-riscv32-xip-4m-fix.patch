@@ -1,0 +1,134 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -892,7 +892,7 @@ endmenu # "Boot options"
+ config BUILTIN_DTB
+ 	bool
+ 	depends on OF && NONPORTABLE
+-	default y if XIP_KERNEL
++	default n
+ 
+ config PORTABLE
+ 	bool
+diff --git a/arch/riscv/include/asm/pgtable.h b/arch/riscv/include/asm/pgtable.h
+--- a/arch/riscv/include/asm/pgtable.h
++++ b/arch/riscv/include/asm/pgtable.h
+@@ -21,7 +21,11 @@
+ #ifdef CONFIG_64BIT
+ /* Leave 2GB for kernel and BPF at the end of the address space */
+ #define KERNEL_LINK_ADDR	(ADDRESS_SPACE_END - SZ_2G + 1)
++#else
++#ifdef CONFIG_XIP_KERNEL
++#define KERNEL_LINK_ADDR	(PAGE_OFFSET - XIP_OFFSET)
+ #else
+ #define KERNEL_LINK_ADDR	PAGE_OFFSET
++#endif
+ #endif
+ 
+ /* Number of entries in the page global directory */
+@@ -37,7 +41,11 @@
+ #define KERN_VIRT_SIZE          ((PTRS_PER_PGD / 2 * PGDIR_SIZE) / 2)
+ 
+ #define VMALLOC_SIZE     (KERN_VIRT_SIZE >> 1)
++#if defined(CONFIG_XIP_KERNEL) && !defined(CONFIG_64BIT)
++#define VMALLOC_END      KERNEL_LINK_ADDR
++#else
+ #define VMALLOC_END      PAGE_OFFSET
++#endif
+ #define VMALLOC_START    (VMALLOC_END - VMALLOC_SIZE)
+ 
+ #define BPF_JIT_REGION_SIZE	(SZ_128M)
+diff --git a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+--- a/arch/riscv/kernel/head.S
++++ b/arch/riscv/kernel/head.S
+@@ -273,10 +273,12 @@ _start_kernel:
+ 	la sp, _end + THREAD_SIZE
+ 	XIP_FIXUP_OFFSET sp
+ 	mv s0, a0
++	mv s1, a1
+ 	call __copy_data
+ 
+-	/* Restore a0 copy */
++	/* Restore a0 (hartid) and a1 (dtb_pa) */
+ 	mv a0, s0
++	mv a1, s1
+ #endif
+ #ifndef CONFIG_XIP_KERNEL
+ 	/* Clear BSS for flat non-ELF images */
+diff --git a/arch/riscv/include/asm/sparsemem.h b/arch/riscv/include/asm/sparsemem.h
+--- a/arch/riscv/include/asm/sparsemem.h
++++ b/arch/riscv/include/asm/sparsemem.h
+@@ -6,9 +6,10 @@
+ #ifdef CONFIG_SPARSEMEM
+ #ifdef CONFIG_64BIT
+ #define MAX_PHYSMEM_BITS	56
++#define SECTION_SIZE_BITS	27
+ #else
+ #define MAX_PHYSMEM_BITS	32
++#define SECTION_SIZE_BITS	23
+ #endif /* CONFIG_64BIT */
+-#define SECTION_SIZE_BITS	27
+ #endif /* CONFIG_SPARSEMEM */
+ 
+ #endif /* _ASM_RISCV_SPARSEMEM_H */
+diff --git a/arch/riscv/mm/init.c b/arch/riscv/mm/init.c
+--- a/arch/riscv/mm/init.c
++++ b/arch/riscv/mm/init.c
+@@ -716,9 +716,11 @@ asmlinkage void __init __copy_data(void)
+ {
+ 	void *from = (void *)(&__data_loc);
+ 	void *to = (void *)CONFIG_PHYS_RAM_BASE;
+-	size_t sz = (size_t)((uintptr_t)(&_end) - (uintptr_t)(&_sdata));
++	size_t data_sz = (size_t)((uintptr_t)(&__bss_start) - (uintptr_t)(&_sdata));
++	size_t bss_sz = (size_t)((uintptr_t)(&__bss_stop) - (uintptr_t)(&__bss_start));
+ 
+-	memcpy(to, from, sz);
++	memcpy(to, from, data_sz);
++	memset((char *)to + data_sz, 0, bss_sz);
+ }
+ #endif
+ 
+@@ -923,12 +925,14 @@ static void __init create_kernel_page_table(pgd_t *pgdir,
+ 				   kernel_map.xiprom + (va - kernel_map.virt_addr),
+ 				   PMD_SIZE, PAGE_KERNEL_EXEC);
+ 
+-	/* Map the data in RAM */
+-	end_va = kernel_map.virt_addr + kernel_map.size;
+-	for (va = kernel_map.virt_addr + XIP_OFFSET; va < end_va; va += PMD_SIZE)
+-		create_pgd_mapping(pgdir, va,
+-				   kernel_map.phys_addr + (va - (kernel_map.virt_addr + XIP_OFFSET)),
+-				   PMD_SIZE, PAGE_KERNEL);
++	/* Map the data in RAM (on 32-bit final, linear mapping already covers PAGE_OFFSET) */
++	if (IS_ENABLED(CONFIG_64BIT) || early) {
++		end_va = kernel_map.virt_addr + kernel_map.size;
++		for (va = kernel_map.virt_addr + XIP_OFFSET; va < end_va; va += PMD_SIZE)
++			create_pgd_mapping(pgdir, va,
++					   kernel_map.phys_addr + (va - (kernel_map.virt_addr + XIP_OFFSET)),
++					   PMD_SIZE, PAGE_KERNEL);
++	}
+ }
+ #else
+ static void __init create_kernel_page_table(pgd_t *pgdir, bool early)
+@@ -1193,8 +1197,13 @@ asmlinkage void __init setup_vm(uintptr_t dtb_pa)
+ #endif
+ #else
+ 	/* Setup trampoline PGD */
++#ifdef CONFIG_XIP_KERNEL
++	create_pgd_mapping(trampoline_pg_dir, kernel_map.virt_addr,
++			   kernel_map.xiprom, PGDIR_SIZE, PAGE_KERNEL_EXEC);
++#else
+ 	create_pgd_mapping(trampoline_pg_dir, kernel_map.virt_addr,
+ 			   kernel_map.phys_addr, PGDIR_SIZE, PAGE_KERNEL_EXEC);
++#endif
+ #endif
+ 
+ 	/*
+@@ -1336,7 +1345,7 @@ static void __init setup_vm_final(void)
+ 	create_linear_mapping_page_table();
+ 
+ 	/* Map the kernel */
+-	if (IS_ENABLED(CONFIG_64BIT))
++	if (IS_ENABLED(CONFIG_64BIT) || IS_ENABLED(CONFIG_XIP_KERNEL))
+ 		create_kernel_page_table(swapper_pg_dir, false);
+ 
+ #ifdef CONFIG_KASAN

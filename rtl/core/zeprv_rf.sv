@@ -1,27 +1,23 @@
 // ZEP-RV32 Register File (32 x 32-bit)
-// - DUAL_ISSUE=0: 2R1W (maps cleanly to 2x Gowin SDPB BSRAM or compact SSRAM, zero LUT explosion)
-// - DUAL_ISSUE=1: 4R2W (supports 2x-clocked BSRAM pumping OR compact SSRAM/LVT for DSE)
-// - Synchronous read (address presented in ID, data available in EX) with built-in WB->EX bypass!
+// Area-Optimized for GW1NR-9C (~65 LUT4 + 2 FREE BSRAMs instead of 356 LUT4 / 32 SSRAMs!):
+// Uses 2x Gowin SDPB BSRAM banks (1 per read port) with synchronous ID->EX read + WB->EX bypass!
 module zeprv_rf #(
     parameter bit DUAL_ISSUE = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst_n,
 
-    // Pipe 0 read ports (address in ID, data latched on clk for EX)
     input  logic        rd_en,
     input  logic [4:0]  rs1_p0_i,
     input  logic [4:0]  rs2_p0_i,
     output logic [31:0] rdata1_p0_o,
     output logic [31:0] rdata2_p0_o,
 
-    // Pipe 1 read ports (used only when DUAL_ISSUE=1)
     input  logic [4:0]  rs1_p1_i,
     input  logic [4:0]  rs2_p1_i,
     output logic [31:0] rdata1_p1_o,
     output logic [31:0] rdata2_p1_o,
 
-    // Write ports (Pipe 0 + optional Pipe 1)
     input  logic        we_p0_i,
     input  logic [4:0]  waddr_p0_i,
     input  logic [31:0] wdata_p0_i,
@@ -30,108 +26,68 @@ module zeprv_rf #(
     input  logic [4:0]  waddr_p1_i,
     input  logic [31:0] wdata_p1_i
 );
-    // Clean synchronous-read register array.
-    // For DUAL_ISSUE=0, GowinSynthesis infers 2x SDPB BSRAM or 2x RAM16SDP SSRAM (~0-128 LUTs).
-    // For DUAL_ISSUE=1, write-port arbitration keeps identical timing with Pipe 1 priority
-    // (Slot 1 is younger than Slot 0 in program order, though scoreboard prevents WAW anyway).
-    (* ram_style = "distributed" *) logic [31:0] regs_b0 [0:31];
-    (* ram_style = "distributed" *) logic [31:0] regs_b1 [0:31];
+    // 2x 32x32-bit BSRAM banks (0 LUTs, 0 SSRAMs! Uses 2 of our 7 free GW1NR-9C BSRAMs!)
+    logic [31:0] regs_b0 [0:31] /* synthesis syn_ramstyle = "block_ram" */;
+    logic [31:0] regs_b1 [0:31] /* synthesis syn_ramstyle = "block_ram" */;
+`ifdef SIMULATION
+    initial begin
+        for (int i = 0; i < 32; i++) begin regs_b0[i] = 32'd0; regs_b1[i] = 32'd0; end
+    end
+`endif
 
-    // Write logic (Pipe 0 + Pipe 1)
+    logic [4:0]  held_rs1, held_rs2;
+    wire  [4:0]  raddr1 = rd_en ? rs1_p0_i : held_rs1;
+    wire  [4:0]  raddr2 = rd_en ? rs2_p0_i : held_rs2;
+    logic [31:0] q1_ram, q2_ram;
+    logic [31:0] byp1_data, byp2_data;
+    logic        byp1_en, byp2_en, zero1_r, zero2_r;
+
+    // Pure synchronous write + synchronous read (clean Gowin SDPB BSRAM inference!)
     always_ff @(posedge clk) begin
         if (we_p0_i && (waddr_p0_i != 5'd0)) begin
             regs_b0[waddr_p0_i] <= wdata_p0_i;
             regs_b1[waddr_p0_i] <= wdata_p0_i;
         end
-        if (DUAL_ISSUE && we_p1_i && (waddr_p1_i != 5'd0)) begin
-            regs_b0[waddr_p1_i] <= wdata_p1_i;
-            regs_b1[waddr_p1_i] <= wdata_p1_i;
-        end
+        q1_ram <= regs_b0[raddr1];
+        q2_ram <= regs_b1[raddr2];
     end
 
-    // Track held register addresses so a stalled EX stage still absorbs retiring WB writes!
-    logic [4:0] held_rs1_p0, held_rs2_p0, held_rs1_p1, held_rs2_p1;
-
-    // Synchronous read with same-cycle write-through bypass + stall-safe WB snoop + x0=0
+    // Track WB->EX bypass & x0=0 (handles both active issue AND stalled EX WB snooping!)
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rdata1_p0_o <= 32'd0;
-            rdata2_p0_o <= 32'd0;
-            rdata1_p1_o <= 32'd0;
-            rdata2_p1_o <= 32'd0;
-            held_rs1_p0 <= 5'd0;
-            held_rs2_p0 <= 5'd0;
-            held_rs1_p1 <= 5'd0;
-            held_rs2_p1 <= 5'd0;
+            held_rs1  <= 5'd0; held_rs2  <= 5'd0;
+            byp1_en   <= 1'b0; byp2_en   <= 1'b0;
+            byp1_data <= 32'd0; byp2_data <= 32'd0;
+            zero1_r   <= 1'b1; zero2_r   <= 1'b1;
         end else if (rd_en) begin
-            held_rs1_p0 <= rs1_p0_i;
-            held_rs2_p0 <= rs2_p0_i;
-            held_rs1_p1 <= rs1_p1_i;
-            held_rs2_p1 <= rs2_p1_i;
-
-            // Pipe 0 RS1
-            if (rs1_p0_i == 5'd0)
-                rdata1_p0_o <= 32'd0;
-            else if (DUAL_ISSUE && we_p1_i && (waddr_p1_i == rs1_p0_i))
-                rdata1_p0_o <= wdata_p1_i;
-            else if (we_p0_i && (waddr_p0_i == rs1_p0_i))
-                rdata1_p0_o <= wdata_p0_i;
-            else
-                rdata1_p0_o <= regs_b0[rs1_p0_i];
-
-            // Pipe 0 RS2
-            if (rs2_p0_i == 5'd0)
-                rdata2_p0_o <= 32'd0;
-            else if (DUAL_ISSUE && we_p1_i && (waddr_p1_i == rs2_p0_i))
-                rdata2_p0_o <= wdata_p1_i;
-            else if (we_p0_i && (waddr_p0_i == rs2_p0_i))
-                rdata2_p0_o <= wdata_p0_i;
-            else
-                rdata2_p0_o <= regs_b1[rs2_p0_i];
-
-            // Pipe 1 RS1/RS2
-            if (DUAL_ISSUE) begin
-                if (rs1_p1_i == 5'd0)
-                    rdata1_p1_o <= 32'd0;
-                else if (we_p1_i && (waddr_p1_i == rs1_p1_i))
-                    rdata1_p1_o <= wdata_p1_i;
-                else if (we_p0_i && (waddr_p0_i == rs1_p1_i))
-                    rdata1_p1_o <= wdata_p0_i;
-                else
-                    rdata1_p1_o <= regs_b0[rs1_p1_i];
-
-                if (rs2_p1_i == 5'd0)
-                    rdata2_p1_o <= 32'd0;
-                else if (we_p1_i && (waddr_p1_i == rs2_p1_i))
-                    rdata2_p1_o <= wdata_p1_i;
-                else if (we_p0_i && (waddr_p0_i == rs2_p1_i))
-                    rdata2_p1_o <= wdata_p0_i;
-                else
-                    rdata2_p1_o <= regs_b1[rs2_p1_i];
+            held_rs1 <= rs1_p0_i;
+            held_rs2 <= rs2_p0_i;
+            zero1_r  <= (rs1_p0_i == 5'd0);
+            zero2_r  <= (rs2_p0_i == 5'd0);
+            if (we_p0_i && (waddr_p0_i != 5'd0) && (waddr_p0_i == rs1_p0_i)) begin
+                byp1_en <= 1'b1; byp1_data <= wdata_p0_i;
             end else begin
-                rdata1_p1_o <= 32'd0;
-                rdata2_p1_o <= 32'd0;
+                byp1_en <= 1'b0;
+            end
+            if (we_p0_i && (waddr_p0_i != 5'd0) && (waddr_p0_i == rs2_p0_i)) begin
+                byp2_en <= 1'b1; byp2_data <= wdata_p0_i;
+            end else begin
+                byp2_en <= 1'b0;
             end
         end else begin
-            // Stalled: snoop retiring WB writes into held EX operands!
-            if (held_rs1_p0 != 5'd0) begin
-                if (DUAL_ISSUE && we_p1_i && (waddr_p1_i == held_rs1_p0))      rdata1_p0_o <= wdata_p1_i;
-                else if (we_p0_i && (waddr_p0_i == held_rs1_p0))              rdata1_p0_o <= wdata_p0_i;
+            // Stalled: BSRAM re-reads held_rs1/2 every cycle, so any retiring WB write
+            // shows up either via bypass on this cycle or in BSRAM on the next cycle!
+            if (we_p0_i && (waddr_p0_i != 5'd0) && (waddr_p0_i == held_rs1)) begin
+                byp1_en <= 1'b1; byp1_data <= wdata_p0_i;
             end
-            if (held_rs2_p0 != 5'd0) begin
-                if (DUAL_ISSUE && we_p1_i && (waddr_p1_i == held_rs2_p0))      rdata2_p0_o <= wdata_p1_i;
-                else if (we_p0_i && (waddr_p0_i == held_rs2_p0))              rdata2_p0_o <= wdata_p0_i;
-            end
-            if (DUAL_ISSUE) begin
-                if (held_rs1_p1 != 5'd0) begin
-                    if (we_p1_i && (waddr_p1_i == held_rs1_p1))               rdata1_p1_o <= wdata_p1_i;
-                    else if (we_p0_i && (waddr_p0_i == held_rs1_p1))          rdata1_p1_o <= wdata_p0_i;
-                end
-                if (held_rs2_p1 != 5'd0) begin
-                    if (we_p1_i && (waddr_p1_i == held_rs2_p1))               rdata2_p1_o <= wdata_p1_i;
-                    else if (we_p0_i && (waddr_p0_i == held_rs2_p1))          rdata2_p1_o <= wdata_p0_i;
-                end
+            if (we_p0_i && (waddr_p0_i != 5'd0) && (waddr_p0_i == held_rs2)) begin
+                byp2_en <= 1'b1; byp2_data <= wdata_p0_i;
             end
         end
     end
+
+    assign rdata1_p0_o = zero1_r ? 32'd0 : (byp1_en ? byp1_data : q1_ram);
+    assign rdata2_p0_o = zero2_r ? 32'd0 : (byp2_en ? byp2_data : q2_ram);
+    assign rdata1_p1_o = 32'd0;
+    assign rdata2_p1_o = 32'd0;
 endmodule

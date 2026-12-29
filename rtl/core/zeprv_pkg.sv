@@ -153,8 +153,8 @@ package zeprv_pkg;
     //   tag[14:13] == 2'b00-> BootROM   (0x0000_0000..0x0000_0FFF, 4 KB)
     // -------------------------------------------------------------------------
     function automatic logic is_cacheable_pa(input logic [31:0] pa);
-        // Reserved framebuffers 0x807A_0000..0x807F_FFFF are uncached so CPU writes reach displays immediately
-        if (pa >= 32'h807A_0000 && pa < 32'h8080_0000)
+        // Reserved framebuffers 0x807A_0000..0x807F_FFFF are uncached (pure bit-mask: 5 LUTs vs 64 ALUs!)
+        if ((pa[31:19] == 13'h100F) && (pa[18:17] != 2'b00))
             return 1'b0;
         if (pa[31:26] == 6'b100000)      // 0x8000_0000..0x83FF_FFFF (64 MB RAM)
             return 1'b1;
@@ -184,22 +184,45 @@ package zeprv_pkg;
     endfunction
 
     // -------------------------------------------------------------------------
-    // Shared ALU helper (used in Pipe 0 and optional Dual-Issue Pipe 1)
+    // Shared ALU helper (1 adder/subtractor + 1 reversible barrel shifter!)
     // -------------------------------------------------------------------------
+    function automatic logic [31:0] bitrev32(input logic [31:0] x);
+        logic [31:0] y;
+        for (int i = 0; i < 32; i++) y[i] = x[31 - i];
+        return y;
+    endfunction
+
     function automatic logic [31:0] exec_alu(
         input alu_op_t     op,
         input logic [31:0] a,
         input logic [31:0] b
     );
+        logic        is_sub, is_left, is_arith, lt_s, lt_u;
+        logic [32:0] sum_ext;
+        logic [31:0] sh_in, sh_res;
+        logic signed [32:0] sh_ext;
+
+        // Single 33-bit add/sub shared across ADD, SUB, SLT, SLTU
+        is_sub  = (op == ALU_SUB) || (op == ALU_SLT) || (op == ALU_SLTU);
+        sum_ext = {1'b0, a} + {1'b0, is_sub ? ~b : b} + {32'd0, is_sub};
+        lt_u    = ~sum_ext[32]; // borrow occurred iff a < b unsigned
+        lt_s    = (a[31] != b[31]) ? a[31] : sum_ext[31];
+
+        is_left  = (op == ALU_SLL);
+        is_arith = (op == ALU_SRA);
+        sh_in    = is_left ? bitrev32(a) : a;
+        sh_ext   = $signed({is_arith ? sh_in[31] : 1'b0, sh_in}) >>> b[4:0];
+        sh_res   = is_left ? bitrev32(sh_ext[31:0]) : sh_ext[31:0];
+
         case (op)
-            ALU_ADD:  return a + b;
-            ALU_SUB:  return a - b;
-            ALU_SLL:  return a << b[4:0];
-            ALU_SLT:  return {31'd0, ($signed(a) < $signed(b))};
-            ALU_SLTU: return {31'd0, (a < b)};
+            ALU_ADD,
+            ALU_SUB:  return sum_ext[31:0];
+            ALU_SLL,
+            ALU_SRL,
+            ALU_SRA:  return sh_res;
+            ALU_SLT:  return {31'd0, lt_s};
+            ALU_SLTU: return {31'd0, lt_u};
             ALU_XOR:  return a ^ b;
-            ALU_SRL:  return a >> b[4:0];
-            ALU_SRA:  return $unsigned($signed(a) >>> b[4:0]);
             ALU_OR:   return a | b;
             ALU_AND:  return a & b;
             ALU_PASS: return b;

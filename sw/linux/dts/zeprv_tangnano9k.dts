@@ -1,0 +1,135 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "zeprv,tangnano9k";
+	model = "ZEP-RV32 Linux Dual-Display SoC on Sipeed Tang Nano 9K (GW1NR-9C)";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200n8 console=tty0 root=/dev/mmcblk0 rw rootwait earlycon=uart8250,mmio32,0x10000000 loglevel=5";
+		stdout-path = "serial0:115200n8";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <1000000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv32imac_zicsr_zifencei";
+			riscv,isa-extensions = "i", "m", "a", "c", "zicsr", "zifencei";
+			mmu-type = "riscv,sv32";
+
+			cpu0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+	};
+
+	/* Default 8 MB internal SiP PSRAM; BootROM patches size to 24/40 MB when external 4x ESP-PSRAM64H is present */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x00800000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* OpenSBI v1.5.1 auto-injects its own mmode_resv0/1 nodes at 0x8070_0000..0x8074_FFFF */
+
+		/* HDMI /dev/fb0 (320x240 RGB565, 2x hardware scaled to 640x480@60) */
+		fb0_hdmi_resv: framebuffer@807a0000 {
+			reg = <0x807a0000 0x00030000>;
+			no-map;
+		};
+
+		/* 1.14" ST7789 IPS /dev/fb1 (240x135 Landscape RGB565) */
+		fb1_ips_resv: framebuffer@807d0000 {
+			reg = <0x807d0000 0x00030000>;
+			no-map;
+		};
+	};
+
+	/* Dual Independent Framebuffers: /dev/fb0 (HDMI fbcon) + /dev/fb1 (1.14" ST7789 IPS) */
+	framebuffer_hdmi: framebuffer@807a0000 {
+		compatible = "simple-framebuffer";
+		reg = <0x807a0000 0x00025800>;
+		width = <320>;
+		height = <240>;
+		stride = <640>;
+		format = "r5g6b5";
+		status = "okay";
+	};
+
+	framebuffer_ips: framebuffer@807d0000 {
+		compatible = "simple-framebuffer";
+		reg = <0x807d0000 0x0000fd20>;
+		width = <240>;
+		height = <135>;
+		stride = <480>;
+		format = "r5g6b5";
+		status = "okay";
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+
+		clint0: clint@2000000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0x02000000 0x00010000>;
+			interrupts-extended = <&cpu0_intc 3 &cpu0_intc 7>;
+		};
+
+		plic0: interrupt-controller@c000000 {
+			compatible = "sifive,plic-1.0.0";
+			reg = <0x0c000000 0x00400000>;
+			#interrupt-cells = <1>;
+			interrupt-controller;
+			riscv,ndev = <15>;
+			interrupts-extended = <&cpu0_intc 11 &cpu0_intc 9>;
+		};
+
+		uart0: serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x10000000 0x100>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			clock-frequency = <36000000>;
+			current-speed = <115200>;
+			interrupt-parent = <&plic0>;
+			interrupts = <1>;
+		};
+
+		spi1: spi@10005000 {
+			compatible = "opencores,tiny-spi-rtlsvn2";
+			reg = <0x10005000 0x20>;
+			clock-frequency = <36000000>;
+			baud-width = <16>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			mmc-slot@0 {
+				compatible = "mmc-spi-slot";
+				reg = <0>;
+				voltage-ranges = <3300 3300>;
+				spi-max-frequency = <18000000>;
+			};
+		};
+	};
+};

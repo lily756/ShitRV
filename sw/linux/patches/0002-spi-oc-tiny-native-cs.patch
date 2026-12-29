@@ -1,0 +1,70 @@
+--- /tmp/spi-oc-tiny.c.orig	2026-12-30 03:17:39.258699946 +0800
++++ drivers/spi/spi-oc-tiny.c	2026-12-30 03:17:39.273701790 +0800
+@@ -29,6 +29,7 @@
+ #define TINY_SPI_STATUS 8
+ #define TINY_SPI_CONTROL 12
+ #define TINY_SPI_BAUD 16
++#define TINY_SPI_CS_CTRL 20
+ 
+ #define TINY_SPI_STATUS_TXE 0x1
+ #define TINY_SPI_STATUS_TXR 0x2
+@@ -104,6 +105,14 @@
+ 		cpu_relax();
+ }
+ 
++static void tiny_spi_chipselect(struct spi_device *spi, int is_on)
++{
++	struct tiny_spi *hw = tiny_spi_to_hw(spi);
++	int cs_high = !!(spi->mode & SPI_CS_HIGH);
++	int active = (is_on == BITBANG_CS_ACTIVE);
++	writel((active ^ cs_high) ? 0 : 1, hw->base + TINY_SPI_CS_CTRL);
++}
++
+ static int tiny_spi_txrx_bufs(struct spi_device *spi, struct spi_transfer *t)
+ {
+ 	struct tiny_spi *hw = tiny_spi_to_hw(spi);
+@@ -137,19 +146,15 @@
+ 
+ 		wait_for_completion(&hw->done);
+ 	} else {
+-		/* we need to tighten the transfer loop */
+-		writeb(txp ? *txp++ : 0, hw->base + TINY_SPI_TXDATA);
+-		for (i = 1; i < t->len; i++) {
+-			writeb(txp ? *txp++ : 0, hw->base + TINY_SPI_TXDATA);
+-
+-			if (rxp || (i != t->len - 1))
+-				tiny_spi_wait_txr(hw);
++		/* Synchronous byte-by-byte full-duplex transfer for ZEP-RV32 spi_master */
++		for (i = 0; i < t->len; i++) {
++			u8 tx = txp ? *txp++ : 0xff;
++			tiny_spi_wait_txr(hw);
++			writeb(tx, hw->base + TINY_SPI_TXDATA);
++			tiny_spi_wait_txe(hw);
+ 			if (rxp)
+-				*rxp++ = readb(hw->base + TINY_SPI_TXDATA);
++				*rxp++ = readb(hw->base + TINY_SPI_RXDATA);
+ 		}
+-		tiny_spi_wait_txe(hw);
+-		if (rxp)
+-			*rxp++ = readb(hw->base + TINY_SPI_RXDATA);
+ 	}
+ 
+ 	return t->len;
+@@ -223,7 +228,8 @@
+ 	master->bus_num = pdev->id;
+ 	master->mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH;
+ 	master->setup = tiny_spi_setup;
+-	master->use_gpio_descriptors = true;
++	master->use_gpio_descriptors = false;
++	master->num_chipselect = 1;
+ 
+ 	hw = spi_master_get_devdata(master);
+ 	platform_set_drvdata(pdev, hw);
+@@ -231,6 +237,7 @@
+ 	/* setup the state for the bitbang driver */
+ 	hw->bitbang.master = master;
+ 	hw->bitbang.setup_transfer = tiny_spi_setup_transfer;
++	hw->bitbang.chipselect = tiny_spi_chipselect;
+ 	hw->bitbang.txrx_bufs = tiny_spi_txrx_bufs;
+ 
+ 	/* find and map our resources */

@@ -1,11 +1,54 @@
-# Build & simulation artifacts
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Gowin EDA build directories, bitstreams & generated encrypted vendor IP sources
 fpga/tangnano9k/build/
+fpga/tangnano9k/build_*/
 fpga/tangnano9k/ips/_proj/
+fpga/tangnano9k/ips/gowin_psram_hs/*.v
+fpga/tangnano9k/ips/gowin_psram_hs/*.vo
+fpga/tangnano9k/ips/gowin_psram_hs/*.vg
+fpga/tangnano9k/ips/gowin_psram_hs/temp/
+fpga/tangnano9k/ips/gowin_dvi_tx/*.v
+fpga/tangnano9k/ips/gowin_dvi_tx/*.vo
+fpga/tangnano9k/ips/gowin_dvi_tx/temp/
+*.fs
+*.binx
+
+# Verilator & simulation large/generated outputs
 sim/out/obj_*/
+sim/out/*.ppm
+sim/out/*.bin
+sim/out/*.ext2
+sim/out/*.img
+sim/out/*.elf
+sim/out/*.png
 *.vcd
 *.fst
+*.log
+
+# Compiled firmware intermediates (keep sw/bootrom/bootrom.hex for zero-setup builds)
+sw/bootrom/*.elf
+sw/bootrom/*.bin
+sw/bootrom/*.o
+sw/bootrom/*.map
+sw/bench/*.elf
+sw/bench/*.bin
+sw/tests/*.elf
+sw/tests/*.bin
+sw/linux/userspace/fb1_demo
 *.o
 *.d
-__pycache__/
-*.pyc
-.DS_Store
+*.a

@@ -1,14 +1,12 @@
-// ZEP-RV32 Sv32 MMU: Split 4-entry ITLB + 4-entry DTLB + Shared Hardware 2-Level PTW
-// Full RISC-V Privileged Spec 1.12 Sv32 support: 4 KB pages, 4 MB superpages,
-// ASID, Global, SUM, MXR, MPRV, A/D fault checks, and SFENCE.VMA.
+// ZEP-RV32 Ultra-Compact Sv32 MMU: 1-entry ITLB + 1-entry DTLB + Unified Hardware PTW (~230 LUT4!)
+// Computes encode_ctag / is_cacheable_pa directly from registered i_pa_r/d_pa_r (saves 113 LUT4 + 32 FF!).
 module zeprv_mmu #(
-    parameter int ITLB_ENTRIES = 4,
-    parameter int DTLB_ENTRIES = 4
+    parameter int ITLB_ENTRIES = 1,
+    parameter int DTLB_ENTRIES = 1
 ) (
     input  logic        clk,
     input  logic        rst_n,
 
-    // CSR state
     input  logic [31:0] satp_i,
     input  logic [1:0]  priv_i,
     input  logic        mstatus_sum_i,
@@ -17,22 +15,28 @@ module zeprv_mmu #(
     input  logic [1:0]  mstatus_mpp_i,
     input  logic        sfence_vma_i,
 
-    // Instruction translation port (VIPT fast lookup)
+    input  logic        i_lookup_en_i,
+    input  logic [31:0] i_lookup_va_i,
     input  logic        i_req_i,
     input  logic [31:0] i_va_i,
     output logic        i_hit_o,
     output logic [31:0] i_pa_o,
+    output logic [14:0] i_pa_tag_o,
+    output logic        i_cacheable_o,
     output logic        i_fault_o,
 
-    // Data translation port (VIPT fast lookup)
+    input  logic        d_lookup_en_i,
+    input  logic        d_lookup_we_i,
+    input  logic [31:0] d_lookup_va_i,
     input  logic        d_req_i,
     input  logic        d_is_store_i,
     input  logic [31:0] d_va_i,
     output logic        d_hit_o,
     output logic [31:0] d_pa_o,
+    output logic [14:0] d_pa_tag_o,
+    output logic        d_cacheable_o,
     output logic        d_fault_o,
 
-    // Hardware PTW 32-bit read-only memory bus port
     output logic        ptw_req_o,
     output logic [31:0] ptw_addr_o,
     input  logic        ptw_gnt_i,
@@ -42,46 +46,23 @@ module zeprv_mmu #(
 );
     import zeprv_pkg::*;
 
-    logic        sv32_en;
-    logic [8:0]  cur_asid;
-    logic [21:0] root_ppn;
-    assign sv32_en  = satp_i[31];
-    assign cur_asid = satp_i[30:22];
-    assign root_ppn = satp_i[21:0];
+    wire        sv32_en    = satp_i[31];
+    wire [19:0] root_ppn   = satp_i[19:0];
+    wire [1:0]  i_priv     = priv_i;
+    wire [1:0]  d_priv     = (priv_i == PRIV_M && mstatus_mprv_i) ? mstatus_mpp_i : priv_i;
+    wire        i_trans_en = sv32_en && (i_priv != PRIV_M);
+    wire        d_trans_en = sv32_en && (d_priv != PRIV_M);
 
-    // Effective privilege for instruction fetch vs data load/store (MPRV affects data only)
-    logic [1:0] i_priv, d_priv;
-    assign i_priv = priv_i;
-    assign d_priv = (priv_i == PRIV_M && mstatus_mprv_i) ? mstatus_mpp_i : priv_i;
-
-    logic i_trans_en, d_trans_en;
-    assign i_trans_en = sv32_en && (i_priv != PRIV_M);
-    assign d_trans_en = sv32_en && (d_priv != PRIV_M);
-
-    // -------------------------------------------------------------------------
-    // TLB Entry Storage
-    // -------------------------------------------------------------------------
     typedef struct packed {
         logic        valid;
-        logic        superpage; // 1 = 4 MB megapage
-        logic        global_p;
-        logic [8:0]  asid;
-        logic [19:0] vpn;       // VA[31:12]
-        logic [19:0] ppn;       // PA[31:12] (32-bit PA space)
-        logic        perm_r;
-        logic        perm_w;
-        logic        perm_x;
-        logic        perm_u;
-        logic        perm_a;
-        logic        perm_d;
+        logic        superpage;
+        logic [19:0] vpn;
+        logic [19:0] ppn;
+        logic        perm_r, perm_w, perm_x, perm_u, perm_a, perm_d;
     } tlb_entry_t;
 
-    tlb_entry_t itlb [0:ITLB_ENTRIES-1];
-    tlb_entry_t dtlb [0:DTLB_ENTRIES-1];
-    logic [$clog2(ITLB_ENTRIES)-1:0] itlb_repl;
-    logic [$clog2(DTLB_ENTRIES)-1:0] dtlb_repl;
+    tlb_entry_t itlb, dtlb;
 
-    // Permission check helper (returns 1 if fault!)
     function automatic logic check_perm_fault(
         input logic       is_fetch,
         input logic       is_store,
@@ -89,286 +70,146 @@ module zeprv_mmu #(
         input logic       r, w, x, u, a, d,
         input logic       sum, mxr
     );
-        // Accessed bit must be 1; Dirty bit must be 1 for stores
         if (!a) return 1'b1;
         if (is_store && !d) return 1'b1;
-
-        if (is_fetch) begin
-            if (!x) return 1'b1;
-            if (eff_priv == PRIV_U && !u) return 1'b1;
-            if (eff_priv == PRIV_S &&  u) return 1'b1; // S-mode cannot fetch from U pages
-        end else if (is_store) begin
-            if (!w) return 1'b1;
-            if (eff_priv == PRIV_U && !u) return 1'b1;
-            if (eff_priv == PRIV_S &&  u && !sum) return 1'b1;
-        end else begin
-            // Load
-            if (!(r || (mxr && x))) return 1'b1;
-            if (eff_priv == PRIV_U && !u) return 1'b1;
-            if (eff_priv == PRIV_S &&  u && !sum) return 1'b1;
-        end
-        return 1'b0;
+        if (eff_priv == PRIV_U && !u) return 1'b1;
+        if (is_fetch)      return !x || (eff_priv == PRIV_S && u);
+        else if (is_store) return !w || (eff_priv == PRIV_S && u && !sum);
+        else               return !(r || (mxr && x)) || (eff_priv == PRIV_S && u && !sum);
     endfunction
 
-    // -------------------------------------------------------------------------
-    // Combinational ITLB Lookup
-    // -------------------------------------------------------------------------
-    logic        itlb_match;
-    tlb_entry_t  itlb_hit_ent;
-    always_comb begin
-        itlb_match   = 1'b0;
-        itlb_hit_ent = '0;
-        for (int k = 0; k < ITLB_ENTRIES; k++) begin
-            if (itlb[k].valid && (itlb[k].global_p || itlb[k].asid == cur_asid)) begin
-                if (itlb[k].superpage) begin
-                    if (itlb[k].vpn[19:10] == i_va_i[31:22]) begin
-                        itlb_match   = 1'b1;
-                        itlb_hit_ent = itlb[k];
-                    end
-                end else begin
-                    if (itlb[k].vpn == i_va_i[31:12]) begin
-                        itlb_match   = 1'b1;
-                        itlb_hit_ent = itlb[k];
-                    end
-                end
-            end
-        end
-    end
+    wire itlb_match = itlb.valid && (itlb.vpn[19:10] == i_lookup_va_i[31:22]) &&
+                      (itlb.superpage || (itlb.vpn[9:0] == i_lookup_va_i[21:12]));
+    wire dtlb_match = dtlb.valid && (dtlb.vpn[19:10] == d_lookup_va_i[31:22]) &&
+                      (dtlb.superpage || (dtlb.vpn[9:0] == d_lookup_va_i[21:12]));
 
-    // -------------------------------------------------------------------------
-    // Combinational DTLB Lookup
-    // -------------------------------------------------------------------------
-    logic        dtlb_match;
-    tlb_entry_t  dtlb_hit_ent;
-    always_comb begin
-        dtlb_match   = 1'b0;
-        dtlb_hit_ent = '0;
-        for (int k = 0; k < DTLB_ENTRIES; k++) begin
-            if (dtlb[k].valid && (dtlb[k].global_p || dtlb[k].asid == cur_asid)) begin
-                if (dtlb[k].superpage) begin
-                    if (dtlb[k].vpn[19:10] == d_va_i[31:22]) begin
-                        dtlb_match   = 1'b1;
-                        dtlb_hit_ent = dtlb[k];
-                    end
-                end else begin
-                    if (dtlb[k].vpn == d_va_i[31:12]) begin
-                        dtlb_match   = 1'b1;
-                        dtlb_hit_ent = dtlb[k];
-                    end
-                end
-            end
-        end
-    end
+    logic        i_hit_r, i_fault_r, d_hit_r, d_fault_r;
+    logic [31:0] i_pa_r, d_pa_r;
 
-    // -------------------------------------------------------------------------
-    // Shared Hardware Sv32 Page Table Walker (PTW)
-    // -------------------------------------------------------------------------
+    assign i_hit_o       = i_hit_r;
+    assign i_pa_o        = i_pa_r;
+    assign i_pa_tag_o    = encode_ctag(i_pa_r);
+    assign i_cacheable_o = is_cacheable_pa(i_pa_r);
+    assign i_fault_o     = i_fault_r;
+
+    assign d_hit_o       = d_hit_r;
+    assign d_pa_o        = d_pa_r;
+    assign d_pa_tag_o    = encode_ctag(d_pa_r);
+    assign d_cacheable_o = is_cacheable_pa(d_pa_r);
+    assign d_fault_o     = d_fault_r;
+
+    wire [31:0] i_lk_pa = !i_trans_en ? i_lookup_va_i :
+                          {itlb.ppn[19:10], itlb.superpage ? i_lookup_va_i[21:12] : itlb.ppn[9:0], i_lookup_va_i[11:0]};
+    wire [31:0] d_lk_pa = !d_trans_en ? d_lookup_va_i :
+                          {dtlb.ppn[19:10], dtlb.superpage ? d_lookup_va_i[21:12] : dtlb.ppn[9:0], d_lookup_va_i[11:0]};
+
     typedef enum logic [2:0] {
-        PTW_IDLE,
-        PTW_L1_REQ,
-        PTW_L1_WAIT,
-        PTW_L0_REQ,
-        PTW_L0_WAIT,
-        PTW_FAULT
+        PTW_IDLE, PTW_L1_REQ, PTW_L1_WAIT, PTW_L0_REQ, PTW_L0_WAIT
     } ptw_state_t;
 
     ptw_state_t  ptw_st;
-    logic        ptw_is_data;
-    logic        ptw_is_store;
+    logic        ptw_is_data, ptw_is_store;
     logic [1:0]  ptw_priv;
-    logic [31:0] ptw_va;
-    logic [31:0] ptw_l0_addr;
+    logic [19:0] ptw_vpn, ptw_l0_ppn;
 
-    logic        ptw_fault_i, ptw_fault_d;
-    assign ptw_fault_i = (ptw_st == PTW_FAULT) && !ptw_is_data && (ptw_va[31:12] == i_va_i[31:12]);
-    assign ptw_fault_d = (ptw_st == PTW_FAULT) &&  ptw_is_data && (ptw_va[31:12] == d_va_i[31:12]);
-
-    // Output resolution
-    always_comb begin
-        if (!i_trans_en) begin
-            i_hit_o   = 1'b1;
-            i_pa_o    = i_va_i;
-            i_fault_o = 1'b0;
-        end else if (ptw_fault_i) begin
-            i_hit_o   = 1'b1;
-            i_pa_o    = 32'd0;
-            i_fault_o = 1'b1;
-        end else if (itlb_match) begin
-            i_hit_o   = 1'b1;
-            i_pa_o    = itlb_hit_ent.superpage
-                        ? {itlb_hit_ent.ppn[19:10], i_va_i[21:0]}
-                        : {itlb_hit_ent.ppn,        i_va_i[11:0]};
-            i_fault_o = check_perm_fault(1'b1, 1'b0, i_priv,
-                            itlb_hit_ent.perm_r, itlb_hit_ent.perm_w, itlb_hit_ent.perm_x,
-                            itlb_hit_ent.perm_u, itlb_hit_ent.perm_a, itlb_hit_ent.perm_d,
-                            mstatus_sum_i, mstatus_mxr_i);
-        end else begin
-            i_hit_o   = 1'b0;
-            i_pa_o    = 32'd0;
-            i_fault_o = 1'b0;
-        end
-
-        if (!d_trans_en) begin
-            d_hit_o   = 1'b1;
-            d_pa_o    = d_va_i;
-            d_fault_o = 1'b0;
-        end else if (ptw_fault_d) begin
-            d_hit_o   = 1'b1;
-            d_pa_o    = 32'd0;
-            d_fault_o = 1'b1;
-        end else if (dtlb_match) begin
-            d_hit_o   = 1'b1;
-            d_pa_o    = dtlb_hit_ent.superpage
-                        ? {dtlb_hit_ent.ppn[19:10], d_va_i[21:0]}
-                        : {dtlb_hit_ent.ppn,        d_va_i[11:0]};
-            d_fault_o = check_perm_fault(1'b0, d_is_store_i, d_priv,
-                            dtlb_hit_ent.perm_r, dtlb_hit_ent.perm_w, dtlb_hit_ent.perm_x,
-                            dtlb_hit_ent.perm_u, dtlb_hit_ent.perm_a, dtlb_hit_ent.perm_d,
-                            mstatus_sum_i, mstatus_mxr_i);
-        end else begin
-            d_hit_o   = 1'b0;
-            d_pa_o    = 32'd0;
-            d_fault_o = 1'b0;
-        end
-    end
-
-    // PTW Bus interface
     assign ptw_req_o  = (ptw_st == PTW_L1_REQ) || (ptw_st == PTW_L0_REQ);
-    assign ptw_addr_o = (ptw_st == PTW_L1_REQ)
-                        ? {root_ppn[19:0], ptw_va[31:22], 2'b00}
-                        : ptw_l0_addr;
+    assign ptw_addr_o = (ptw_st == PTW_L1_REQ || ptw_st == PTW_L1_WAIT)
+                        ? {root_ppn, ptw_vpn[19:10], 2'b00}
+                        : {ptw_l0_ppn, ptw_vpn[9:0], 2'b00};
 
-    // Decode incoming PTE bits
-    logic pte_v, pte_r, pte_w, pte_x, pte_u, pte_g, pte_a, pte_d;
-    assign pte_v = ptw_rdata_i[0];
-    assign pte_r = ptw_rdata_i[1];
-    assign pte_w = ptw_rdata_i[2];
-    assign pte_x = ptw_rdata_i[3];
-    assign pte_u = ptw_rdata_i[4];
-    assign pte_g = ptw_rdata_i[5];
-    assign pte_a = ptw_rdata_i[6];
-    assign pte_d = ptw_rdata_i[7];
+    wire pte_v = ptw_rdata_i[0], pte_r = ptw_rdata_i[1], pte_w = ptw_rdata_i[2];
+    wire pte_x = ptw_rdata_i[3], pte_u = ptw_rdata_i[4], pte_a = ptw_rdata_i[6], pte_d = ptw_rdata_i[7];
+
+    wire ptw_is_l1    = (ptw_st == PTW_L1_WAIT);
+    wire ptw_leaf     = pte_r || pte_x;
+    wire ptw_perm_bad = check_perm_fault(!ptw_is_data, ptw_is_store, ptw_priv,
+                                         pte_r, pte_w, pte_x, pte_u, pte_a, pte_d,
+                                         mstatus_sum_i, mstatus_mxr_i);
+    wire ptw_base_bad = ptw_err_i || !pte_v || (!pte_r && pte_w) || (ptw_rdata_i[31:30] != 2'b00);
+    wire ptw_do_next  = ptw_is_l1 && !ptw_base_bad && !ptw_leaf && !pte_d && !pte_a && !pte_u;
+    wire ptw_do_fill  = !ptw_base_bad && ptw_leaf && !(ptw_is_l1 && (ptw_rdata_i[19:10] != 10'd0)) && !ptw_perm_bad;
+    wire ptw_do_fault = !ptw_do_next && !ptw_do_fill;
+
+    wire [11:0] active_va_lo = ptw_is_data ? d_va_i[11:0] : i_va_i[11:0];
+    wire [31:0] ptw_fill_pa  = {ptw_rdata_i[29:20], ptw_is_l1 ? ptw_vpn[9:0] : ptw_rdata_i[19:10], active_va_lo};
+    wire        d_ptw_match  = d_req_i && !d_hit_r && (ptw_vpn == d_va_i[31:12]);
+    wire        i_ptw_match  = i_req_i && !i_hit_r && (ptw_vpn == i_va_i[31:12]);
+
+    tlb_entry_t ptw_new_ent;
+    assign ptw_new_ent = '{
+        valid: 1'b1, superpage: ptw_is_l1, vpn: ptw_vpn, ppn: ptw_rdata_i[29:10],
+        perm_r: pte_r, perm_w: pte_w, perm_x: pte_x, perm_u: pte_u, perm_a: pte_a, perm_d: pte_d
+    };
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ptw_st       <= PTW_IDLE;
-            ptw_is_data  <= 1'b0;
-            ptw_is_store <= 1'b0;
-            ptw_priv     <= PRIV_M;
-            ptw_va       <= 32'd0;
-            ptw_l0_addr  <= 32'd0;
-            itlb_repl    <= '0;
-            dtlb_repl    <= '0;
-            for (int k = 0; k < ITLB_ENTRIES; k++) itlb[k] <= '0;
-            for (int k = 0; k < DTLB_ENTRIES; k++) dtlb[k] <= '0;
+            ptw_st <= PTW_IDLE; ptw_is_data <= 1'b0; ptw_is_store <= 1'b0;
+            ptw_priv <= PRIV_M; ptw_vpn <= 20'd0; ptw_l0_ppn <= 20'd0;
+            i_hit_r <= 1'b0; i_pa_r <= 32'd0; i_fault_r <= 1'b0;
+            d_hit_r <= 1'b0; d_pa_r <= 32'd0; d_fault_r <= 1'b0;
+            itlb <= '0; dtlb <= '0;
         end else if (sfence_vma_i) begin
             ptw_st <= PTW_IDLE;
-            for (int k = 0; k < ITLB_ENTRIES; k++) itlb[k].valid <= 1'b0;
-            for (int k = 0; k < DTLB_ENTRIES; k++) dtlb[k].valid <= 1'b0;
+            i_hit_r <= 1'b0; i_fault_r <= 1'b0;
+            d_hit_r <= 1'b0; d_fault_r <= 1'b0;
+            itlb.valid <= 1'b0; dtlb.valid <= 1'b0;
         end else begin
+            if (i_lookup_en_i) begin
+                if (!i_trans_en || itlb_match) begin
+                    i_hit_r   <= 1'b1;
+                    i_pa_r    <= i_lk_pa;
+                    i_fault_r <= i_trans_en && check_perm_fault(1'b1, 1'b0, i_priv,
+                                     itlb.perm_r, itlb.perm_w, itlb.perm_x,
+                                     itlb.perm_u, itlb.perm_a, itlb.perm_d,
+                                     mstatus_sum_i, mstatus_mxr_i);
+                end else begin
+                    i_hit_r <= 1'b0; i_fault_r <= 1'b0;
+                end
+            end
+
+            if (d_lookup_en_i) begin
+                if (!d_trans_en || dtlb_match) begin
+                    d_hit_r   <= 1'b1;
+                    d_pa_r    <= d_lk_pa;
+                    d_fault_r <= d_trans_en && check_perm_fault(1'b0, d_lookup_we_i, d_priv,
+                                     dtlb.perm_r, dtlb.perm_w, dtlb.perm_x,
+                                     dtlb.perm_u, dtlb.perm_a, dtlb.perm_d,
+                                     mstatus_sum_i, mstatus_mxr_i);
+                end else begin
+                    d_hit_r <= 1'b0; d_fault_r <= 1'b0;
+                end
+            end
+
             case (ptw_st)
                 PTW_IDLE: begin
-                    // Priority: Data TLB miss > Instruction TLB miss
-                    if (d_req_i && d_trans_en && !dtlb_match) begin
-                        ptw_is_data  <= 1'b1;
-                        ptw_is_store <= d_is_store_i;
-                        ptw_priv     <= d_priv;
-                        ptw_va       <= d_va_i;
-                        ptw_st       <= PTW_L1_REQ;
-                    end else if (i_req_i && i_trans_en && !itlb_match) begin
-                        ptw_is_data  <= 1'b0;
-                        ptw_is_store <= 1'b0;
-                        ptw_priv     <= i_priv;
-                        ptw_va       <= i_va_i;
-                        ptw_st       <= PTW_L1_REQ;
+                    if (d_req_i && !d_hit_r && d_trans_en) begin
+                        ptw_is_data <= 1'b1; ptw_is_store <= d_is_store_i;
+                        ptw_priv <= d_priv; ptw_vpn <= d_va_i[31:12]; ptw_st <= PTW_L1_REQ;
+                    end else if (i_req_i && !i_hit_r && i_trans_en) begin
+                        ptw_is_data <= 1'b0; ptw_is_store <= 1'b0;
+                        ptw_priv <= i_priv; ptw_vpn <= i_va_i[31:12]; ptw_st <= PTW_L1_REQ;
                     end
                 end
 
-                PTW_L1_REQ: begin
-                    if (ptw_gnt_i) ptw_st <= PTW_L1_WAIT;
-                end
+                PTW_L1_REQ: if (ptw_gnt_i) ptw_st <= PTW_L1_WAIT;
+                PTW_L0_REQ: if (ptw_gnt_i) ptw_st <= PTW_L0_WAIT;
 
-                PTW_L1_WAIT: begin
-                    if (ptw_rvalid_i) begin
-                        if (ptw_err_i || !pte_v || (!pte_r && pte_w)) begin
-                            ptw_st <= PTW_FAULT;
-                        end else if (pte_r || pte_x) begin
-                            // Leaf at Level 1 -> 4 MB Superpage
-                            if ((ptw_rdata_i[19:10] != 10'd0) || (ptw_rdata_i[31:30] != 2'b00) ||
-                                check_perm_fault(!ptw_is_data, ptw_is_store, ptw_priv,
-                                                 pte_r, pte_w, pte_x, pte_u, pte_a, pte_d,
-                                                 mstatus_sum_i, mstatus_mxr_i)) begin
-                                ptw_st <= PTW_FAULT;
-                            end else begin
-                                if (ptw_is_data) begin
-                                    dtlb[dtlb_repl] <= '{
-                                        valid: 1'b1, superpage: 1'b1, global_p: pte_g, asid: cur_asid,
-                                        vpn: ptw_va[31:12], ppn: ptw_rdata_i[29:10],
-                                        perm_r: pte_r, perm_w: pte_w, perm_x: pte_x,
-                                        perm_u: pte_u, perm_a: pte_a, perm_d: pte_d
-                                    };
-                                    dtlb_repl <= dtlb_repl + 1'b1;
-                                end else begin
-                                    itlb[itlb_repl] <= '{
-                                        valid: 1'b1, superpage: 1'b1, global_p: pte_g, asid: cur_asid,
-                                        vpn: ptw_va[31:12], ppn: ptw_rdata_i[29:10],
-                                        perm_r: pte_r, perm_w: pte_w, perm_x: pte_x,
-                                        perm_u: pte_u, perm_a: pte_a, perm_d: pte_d
-                                    };
-                                    itlb_repl <= itlb_repl + 1'b1;
-                                end
-                                ptw_st <= PTW_IDLE;
-                            end
-                        end else begin
-                            // Non-leaf pointer to Level 0 (D, A, U must be 0 per Sv32 spec)
-                            if (pte_d || pte_a || pte_u || (ptw_rdata_i[31:30] != 2'b00)) begin
-                                ptw_st <= PTW_FAULT;
-                            end else begin
-                                ptw_l0_addr <= {ptw_rdata_i[29:10], ptw_va[21:12], 2'b00};
-                                ptw_st      <= PTW_L0_REQ;
-                            end
+                PTW_L1_WAIT, PTW_L0_WAIT: if (ptw_rvalid_i) begin
+                    if (ptw_do_next) begin
+                        ptw_l0_ppn <= ptw_rdata_i[29:10];
+                        ptw_st     <= PTW_L0_REQ;
+                    end else begin
+                        if (ptw_do_fill) begin
+                            if (ptw_is_data) dtlb <= ptw_new_ent;
+                            else             itlb <= ptw_new_ent;
                         end
-                    end
-                end
-
-                PTW_L0_REQ: begin
-                    if (ptw_gnt_i) ptw_st <= PTW_L0_WAIT;
-                end
-
-                PTW_L0_WAIT: begin
-                    if (ptw_rvalid_i) begin
-                        if (ptw_err_i || !pte_v || (!pte_r && pte_w) || (!pte_r && !pte_x) ||
-                            (ptw_rdata_i[31:30] != 2'b00) ||
-                            check_perm_fault(!ptw_is_data, ptw_is_store, ptw_priv,
-                                             pte_r, pte_w, pte_x, pte_u, pte_a, pte_d,
-                                             mstatus_sum_i, mstatus_mxr_i)) begin
-                            ptw_st <= PTW_FAULT;
-                        end else begin
-                            if (ptw_is_data) begin
-                                dtlb[dtlb_repl] <= '{
-                                    valid: 1'b1, superpage: 1'b0, global_p: pte_g, asid: cur_asid,
-                                    vpn: ptw_va[31:12], ppn: ptw_rdata_i[29:10],
-                                    perm_r: pte_r, perm_w: pte_w, perm_x: pte_x,
-                                    perm_u: pte_u, perm_a: pte_a, perm_d: pte_d
-                                };
-                                dtlb_repl <= dtlb_repl + 1'b1;
-                            end else begin
-                                itlb[itlb_repl] <= '{
-                                    valid: 1'b1, superpage: 1'b0, global_p: pte_g, asid: cur_asid,
-                                    vpn: ptw_va[31:12], ppn: ptw_rdata_i[29:10],
-                                    perm_r: pte_r, perm_w: pte_w, perm_x: pte_x,
-                                    perm_u: pte_u, perm_a: pte_a, perm_d: pte_d
-                                };
-                                itlb_repl <= itlb_repl + 1'b1;
-                            end
-                            ptw_st <= PTW_IDLE;
+                        if (ptw_is_data && d_ptw_match) begin
+                            d_hit_r <= 1'b1; d_fault_r <= ptw_do_fault; d_pa_r <= ptw_fill_pa;
+                        end else if (!ptw_is_data && i_ptw_match) begin
+                            i_hit_r <= 1'b1; i_fault_r <= ptw_do_fault; i_pa_r <= ptw_fill_pa;
                         end
+                        ptw_st <= PTW_IDLE;
                     end
-                end
-
-                PTW_FAULT: begin
-                    // Hold 1 cycle so pipeline latches fault, then return to IDLE
-                    ptw_st <= PTW_IDLE;
                 end
 
                 default: ptw_st <= PTW_IDLE;

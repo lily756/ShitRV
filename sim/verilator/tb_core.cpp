@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     std::string elf_path;
     uint64_t max_cycles = 500000;
     int ram_lat = 2, flash_lat = 10;
-    bool quiet = false, trace = false;
+    bool quiet = false, trace = false, trace_traps = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
         else if (a == "--flash-lat" && i + 1 < argc) flash_lat = std::stoi(argv[++i]);
         else if (a == "--quiet") quiet = true;
         else if (a == "--trace") trace = true;
+        else if (a == "--trace-traps") trace_traps = true;
         else if (a[0] != '-') elf_path = a;
     }
     if (elf_path.empty()) {
@@ -262,6 +263,15 @@ int main(int argc, char** argv) {
         uint32_t st_wdata  = dut->sim_st_wdata_o;
 
         dut->clk = 1; dut->eval();
+
+        if (trace_traps && dut->rootp->zeprv_core__DOT__trap_en) {
+            auto* r = dut->rootp;
+            std::printf("[TRAP] c=%llu priv=%u pc=%08x cause=%u\n",
+                (unsigned long long)cycles,
+                (unsigned)r->zeprv_core__DOT__u_csr__DOT__priv_r,
+                r->zeprv_core__DOT__ex0_pc,
+                (unsigned)r->zeprv_core__DOT__trap_cause);
+        }
 
         if (st_commit && mem.tohost_addr != 0 && (st_pa & ~3u) == mem.tohost_addr && st_wdata != 0) {
             mem.tohost_written = true;

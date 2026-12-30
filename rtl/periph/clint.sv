@@ -47,11 +47,9 @@ module clint #(
             end
 
             if (wr_en) begin
-                if      (!paddr[15] && !paddr[14])            msip            <= pwdata[0];
+                if      (!paddr[15] && !paddr[14])              msip            <= pwdata[0];
                 else if (!paddr[15] &&  paddr[14] && !paddr[2]) mtimecmp[31:0]  <= pwdata;
                 else if (!paddr[15] &&  paddr[14] &&  paddr[2]) mtimecmp[39:32] <= pwdata[7:0];
-                else if ( paddr[15] && !paddr[2])               mtime[31:0]     <= pwdata;
-                else if ( paddr[15] &&  paddr[2])               mtime[39:32]    <= pwdata[7:0];
             end
 
             irq_m_timer_o <= (mtime >= mtimecmp);

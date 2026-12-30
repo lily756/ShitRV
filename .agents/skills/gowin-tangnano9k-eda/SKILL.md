@@ -32,7 +32,10 @@ description: >-
   - `/dev/cu.usbserial-*0` = MPSSE JTAG (returns `0xFA` to arbitrary bytes)
   - `/dev/cu.usbserial-*1` = UART0 (Pin 17 FPGA TX / Pin 18 FPGA RX)
 - **Zero-Dependency High-Speed Serial on macOS**:
-  - `scripts/host/zep_loader.py` falls back to POSIX `termios` + `select` and sets non-standard high baud rates (e.g., `1125000` / `2250000` bps) via `fcntl.ioctl(fd, 0x80045402, struct.pack("I", baud))` (`IOSSIOSPEED`), requiring zero `pip install`.
+  - `scripts/host/zep_loader.py` falls back to POSIX `termios` + `select` and sets custom baud rates via 64-bit macOS `fcntl.ioctl(fd, 0x80085402, struct.pack("Q", baud))` (`IOSSIOSPEED`, 8-byte `speed_t`), requiring zero `pip install`.
+  - **CRITICAL**: Never invoke `openFPGALoader` while `/dev/cu.usbserial-*1` is open on macOS, or `libusb` claiming interface 0 can wedge interface 1 until USB-C is replugged.
 - **UART0 Flash Programming**:
   - Hold `S2` (Pin 3) and tap `S1` (Pin 4) to force BootROM download mode, then run:
-    `python3 scripts/host/zep_loader.py flash --port /dev/cu.usbserial-21101 --baud 1125000 --file sim/out/flash_xip.bin`
+    `python3 scripts/host/zep_loader.py flash --port /dev/cu.usbserial-21101 --baud 115200 --file sim/out/flash_xip.bin`
+- **Internal 8 MB SiP PSRAM (`PSRAM_HS` `IPUG943`) Silicon Invariants**:
+  - Always enforce `Tcmd >= 14` `clk_out` cycles between ANY two consecutive `cmd_en` pulses in `burst16` mode (e.g., `tcmd_cnt = 14` with registered `cmd_en` matching official `psram_test.v`), and pack byte strobes into the upper 4 parity bits of `SDPX9B` 36-bit BSRAM banks to save ~75 LUT4.

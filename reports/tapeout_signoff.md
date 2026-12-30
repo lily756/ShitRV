@@ -2,7 +2,7 @@
 
 - **项目名称**：`ZEP-RV32` — RV32IMAC + Sv32 MMU Mainline Linux 6.6 XIP Dual-Display SoC
 - **目标芯片**：Gowin `GW1NR-LV9QN88PC6/I5` (`GW1NR-9C`，Sipeed Tang Nano 9K)
-- **签核标签**：`final_tapeout_v1`
+- **签核标签**：`psram_tcmd_v1` (Real-Silicon Tang Nano 9K HIL Sign-Off)
 - **日期**：2026-12-30
 
 ---
@@ -13,11 +13,11 @@
 | :--- | :--- | :--- | :---: |
 | **ISA 功能合规性** | 官方 `riscv-tests` (`rv32ui/um/ua/uc/mi/si`, `-p` & `-v`) | **102 / 102 PASS (100%)** | **PASS** |
 | **全 SoC 外设集成** | 40 MB 双内存 + AXI4 DMA + AdvTimer + TF SPI + 双屏 | **5 / 5 Self-Test PASS** | **PASS** |
-| **FPGA 面积收敛** | LUT4 ≤ 8,640, FF ≤ 6,480, BSRAM ≤ 26, rPLL ≤ 2 | **8,452 LUT4 (97.82%)**, **3,492 FF (53.9%)**, **22/26 BSRAM**, **2/2 rPLL** | **PASS** |
-| **静态时序分析 (STA)** | `sys_clk` ≥ 36.0 MHz, `clk_pix` ≥ 25.2 MHz, 0 Setup/Hold 违例 | **`sys_clk` = 37.089 MHz (`WNS = +0.816 ns`)**, **`clk_pix` = 45.637 MHz**, **`WHS = +0.527 ns`**, **0/0 违例** | **PASS** |
-| **Linux 6.6.75 XIP (8 MB 裸板)** | 挂 `rootfs.ext2`，进入 BusyBox Shell，双屏异显视觉核验 | Tux + `fbcon` HDMI (`/dev/fb0`) + `fb1_demo` IPS (`/dev/fb1`, `RAM:6656KB FREE:4520KB`) + `ttyS0` `ash` | **PASS** |
-| **Linux 6.6.75 XIP (40 MB 双内存)** | 外挂 32 MB 4× `ESP-PSRAM64H` 自动探测 + 字节 RMW + 用户态运行 | 页表分配至 `0x8096_2000`，IPS 显示 `RAM:39096KB FREE:37036KB` | **PASS** |
-| **真板硬件验证 (HIL)** | Phase 0 双屏真板点亮；Phase 6 完整 SoC 比特流烧录与串口联调 | Phase 0 HDMI + 1.14" IPS 真板双屏通过；`zeprv_soc_9k.fs` 已烧录进 `GW1NR-9C` SRAM，待板级 LED/串口联调闭环 | **IN PROGRESS** |
+| **FPGA 面积收敛** | LUT4 ≤ 8,640, FF ≤ 6,480, BSRAM ≤ 26, rPLL ≤ 2 | **8,399 LUT4 (97.21%)**, **3,472 FF (53.6%)**, **22/26 BSRAM**, **2/2 rPLL** | **PASS** |
+| **静态时序分析 (STA)** | `sys_clk` ≥ 36.0 MHz, `clk_pix` ≥ 25.2 MHz, 0 Setup/Hold 违例 | **`sys_clk` = 37.686 MHz (`WNS = +1.243 ns`)**, **`clk_pix` = 48.369 MHz**, **`WHS = +0.453 ns`**, **0/0 违例** | **PASS** |
+| **Linux 6.6.75 XIP (8 MB 裸板)** | 挂 `rootfs.ext2`，进入 BusyBox Shell，双屏异显视觉核验 | 1.14" IPS (`/dev/fb0`) Tux + `fbcon` + HDMI (`/dev/fb1`) `fb1_demo` (`RAM:6656KB FREE:4428KB`) | **PASS** |
+| **Linux 6.6.75 XIP (40 MB 双内存)** | 外挂 32 MB 4× `ESP-PSRAM64H` 自动探测 + 字节 RMW + 用户态运行 | 页表分配至 `0x8096_2000`，显示 `RAM:39096KB FREE:37036KB` | **PASS** |
+| **真板硬件验证 (HIL)** | Tang Nano 9K 实板 8 MB SiP PSRAM、4 MB Flash XIP、真实 TF 卡、双屏异显全链路点亮 | **`embFlash` 烧录 PASS** · **SiP PSRAM 8 KB D$ 驱逐回读 0 误码** · **664/664 扇区 18 MHz `0x3B` XIP CRC32 PASS** · **真机实拍 IPS `/dev/fb0` (Tux + 6.6.75 + `/dev/fb0 /dev/fb1 /dev/mmcblk0`) & HDMI `/dev/fb1` (`RAM:6656KB FREE:4400KB`) 同时点亮！** | **PASS (REAL SILICON)** |
 
 ---
 
@@ -40,7 +40,8 @@
 | 4 | `round8` | 6,391 (74.0%) | 12/26 | -21.833 | +0.519 | 2757/0 | CPU 首次综合，识别 ALU/TLB 关键路径 |
 | 10 | `round12` | 6,085 (70.4%) | 10/26 | -6.809 | +0.539 | 1121/0 | 寄存器堆/Cache/A-ext 复用 `alu0` 面积收敛 |
 | 11 | `final_linux_soc` | 8,544 (98.9%) | 22/26 | -1.762 | +0.487 | 47/0 | 合入 `CSR_SATP` 冲刷与外挂 QPI PSRAM 字节 RMW |
-| 13 | **`final_tapeout_v1`** | **8,452 (97.8%)** | **22/26** | **+0.816** | **+0.527** | **0/0** | 精简未用高位 GPIO (`WIDTH=16→8`) + 最终 2,392 B BootROM，**时序完全收敛 PASS** |
+| 13 | `final_tapeout_v1` | 8,452 (97.8%) | 22/26 | +0.816 | +0.527 | 0/0 | 精简未用高位 GPIO (`WIDTH=16→8`) + 最终 BootROM，时序首次收敛 PASS |
+| 17 | **`psram_tcmd_v1`** | **8,399 (97.2%)** | **22/26** | **+1.243** | **+0.453** | **0/0** | 补齐 `GW1NR-9C` SiP PSRAM `clock_reverse` + `C1_Reverse_Clk="true"` + `IPUG943 Tcmd=16` 冷却 + 36-bit `SDPX9B` 掩码打包，**真机实板点亮 Linux 6.6.75 双屏异显！** |
 
 ---
 

@@ -19,6 +19,14 @@
 
 ---
 
+## 真机实拍 — Tang Nano 9K 单 USB-C 启动主线 Linux 6.6.75 双屏异显
+
+![Tang Nano 9K Real Silicon Linux 6.6.75 Dual Display](docs/images/real_board_linux_dual_display.jpg)
+
+> **真实硬件实拍（零外接模块、单根 USB-C + HDMI）**：前景 1.14" ST7789 IPS (`/dev/fb0`) 正在渲染彩色 Tux 与 Linux 6.6.75 `fbcon`（`MemTotal: 6656 kB` / `MemFree: 4380 kB` / `/dev/fb0` `/dev/fb1` `/dev/mmcblk0`）；背景 HDMI 采集卡 (`/dev/fb1`, 640×480@60) 同步运行 `musl` 用户态 `fb1_demo` 实时仪表盘与彩虹渐变条。
+
+---
+
 ## 双屏异显仿真签核实拍 (Verilator Full-SoC)
 
 | 1.14" ST7789 IPS `/dev/fb0` (Linux 6.6.75 `fbcon` + Tux) | HDMI `/dev/fb1` (8 MB 裸板实时仪表盘) | 40 MB 双内存模式 (`RAM: 39096KB`) |
@@ -28,22 +36,22 @@
 
 ---
 
-## FPGA 资源与时序签核 (`final_tapeout_v1`)
+## FPGA 资源与时序签核 (`psram_tcmd_v1` — Real Silicon Verified)
 
 目标器件：`GW1NR-LV9QN88PC6/I5` (`GW1NR-9C`)，工具链：Gowin EDA `gw_sh` 无头综合/布局布线。
 
 | 指标 | 实测结果 | 目标 / 上限 | 状态 |
 | :--- | :---: | :---: | :---: |
-| **逻辑资源 (LUT4)** | **8,452 / 8,640** (97.82%) | ≤ 8,640 (100%) | **PASS** |
-| **寄存器 (FF)** | **3,492 / 6,480** (53.89%) | ≤ 6,480 | **PASS** |
+| **逻辑资源 (LUT4)** | **8,399 / 8,640** (97.21%) | ≤ 8,640 (100%) | **PASS** |
+| **寄存器 (FF)** | **3,472 / 6,480** (53.58%) | ≤ 6,480 | **PASS** |
 | **片上 RAM (BSRAM)** | **22 / 26** (84.62%) | ≤ 26 | **PASS** |
 | **DSP / rPLL / IO** | **0 / 20** · **2 / 2** · **50 / 71** | 20 · 2 · 71 | **PASS** |
-| **系统主频 `sys_clk`** | **37.089 MHz** (12 级逻辑) | ≥ 36.0 MHz | **PASS** |
-| **像素时钟 `clk_pix`** | **45.637 MHz** (11 级逻辑) | ≥ 25.2 MHz | **PASS** |
-| **Setup / Hold 余量** | **WNS = +0.816 ns**, **WHS = +0.527 ns** | 0 违例 / 0 违例 | **PASS** |
-| **ISA / SoC 验证** | **102/102 `riscv-tests`** · **5/5 SoC Self-Test** | 100% PASS | **PASS** |
+| **系统主频 `sys_clk`** | **37.686 MHz** (16 级逻辑) | ≥ 36.0 MHz | **PASS** |
+| **像素时钟 `clk_pix`** | **48.369 MHz** (9 级逻辑) | ≥ 25.2 MHz | **PASS** |
+| **Setup / Hold 余量** | **WNS = +1.243 ns**, **WHS = +0.453 ns** | 0 违例 / 0 违例 | **PASS** |
+| **ISA / SoC / 真机验证** | **102/102 `riscv-tests`** · **5/5 SoC** · **真机 Linux 6.6.75 双屏点亮** | 100% PASS | **PASS** |
 
-完整 13 轮自动优化轨迹见 [reports/ppa_dashboard.md](reports/ppa_dashboard.md)、架构甜点探索见 [reports/dse_pareto.md](reports/dse_pareto.md)、正式签核报告见 [reports/tapeout_signoff.md](reports/tapeout_signoff.md)。
+完整 17 轮自动优化轨迹见 [reports/ppa_dashboard.md](reports/ppa_dashboard.md)、架构甜点探索见 [reports/dse_pareto.md](reports/dse_pareto.md)、正式签核报告见 [reports/tapeout_signoff.md](reports/tapeout_signoff.md)。
 
 ---
 
@@ -118,9 +126,10 @@ flowchart LR
 zeprv/
 ├── docs/
 │   ├── SPEC.md                 # 完整 SoC 架构规格书、引脚映射与量化性能目标
+│   ├── DESIGN_JOURNEY.md       # 从 Prompt #1 到真机点亮双屏 Linux 的人机共创纪实
 │   ├── BUILD_AND_FLASH.md      # 仿真、Gowin 综合、Linux 交叉编译与真板烧录手册
 │   ├── LINUX_PORTING.md        # 主线 Linux 6.6.75 RV32 XIP / OpenSBI / mmc_spi 移植笔记
-│   └── images/                 # Verilator 双屏异显验证截图
+│   └── images/                 # 真机实拍与 Verilator 双屏异显验证截图
 ├── rtl/
 │   ├── core/                   # RV32IMAC + Sv32 MMU + VIPT I$/D$ + RVC + MulDiv + CSR
 │   ├── soc/                    # AMBA AXI4/APB3 互联、BootROM、SiP PSRAM & 外挂 QPI PSRAM 桥
@@ -144,7 +153,7 @@ zeprv/
 │   └── host/                   # zep_loader.py（零依赖 BL702 高速串口烧录客户端）
 └── reports/
     ├── tapeout_signoff.md      # 工程 Tapeout 签核总报告
-    ├── ppa_dashboard.md        # 13 轮 Gowin 自动化 PPA/时序收敛仪表盘
+    ├── ppa_dashboard.md        # 17 轮 Gowin 自动化 PPA/时序收敛仪表盘
     ├── dse_pareto.md           # M1/M2/BTB 甜点架构 Pareto 报告
     └── iterations.jsonl        # 自动化迭代原始指标日志
 ```

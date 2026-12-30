@@ -148,9 +148,10 @@ static uint8_t spi0_xfer(uint8_t b) {
 static uint32_t flash_jedec_id(void) {
     spi0_cmd_mode(1, 0);
     spi0_xfer(0x9Fu);
-    uint32_t id = ((uint32_t)spi0_xfer(0xFFu) << 16) |
-                  ((uint32_t)spi0_xfer(0xFFu) << 8)  |
-                  ((uint32_t)spi0_xfer(0xFFu));
+    uint32_t b0 = spi0_xfer(0xFFu);
+    uint32_t b1 = spi0_xfer(0xFFu);
+    uint32_t b2 = spi0_xfer(0xFFu);
+    uint32_t id = (b0 << 16) | (b1 << 8) | b2;
     spi0_cmd_mode(1, 1);
     spi0_cmd_mode(0, 1);
     return id;
@@ -306,8 +307,11 @@ static void download_server(uint32_t ram_mb) {
         int has_rx_payload = (cmd == 0x03u || cmd == 0x06u || cmd == 0x08u);
         uint16_t rx_len = has_rx_payload ? len : 0u;
         for (uint16_t i = 0; i < rx_len; i++) pkt_buf[i] = uart_getc();
-        uint32_t rx_crc = (uint32_t)uart_getc() | ((uint32_t)uart_getc() << 8) |
-                          ((uint32_t)uart_getc() << 16) | ((uint32_t)uart_getc() << 24);
+        uint32_t c0 = uart_getc();
+        uint32_t c1 = uart_getc();
+        uint32_t c2 = uart_getc();
+        uint32_t c3 = uart_getc();
+        uint32_t rx_crc = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
 
         uint32_t crc = 0xFFFFFFFFu;
         for (int i = 0; i < 8; i++) {
@@ -318,7 +322,15 @@ static void download_server(uint32_t ram_mb) {
             crc ^= pkt_buf[i];
             for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1u));
         }
-        if (~crc != rx_crc) { send_resp(0, seq, 2, 0, 0); continue; }
+        if (~crc != rx_crc) {
+            uint32_t dbg[4];
+            dbg[0] = ~crc;
+            dbg[1] = rx_crc;
+            dbg[2] = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+            dbg[3] = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+            send_resp(0, seq, 2, (const uint8_t *)dbg, 16);
+            continue;
+        }
 
         switch (cmd) {
         case 0x01: {

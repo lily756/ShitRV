@@ -8,7 +8,7 @@ description: ZEP-RV32 (Sipeed Tang Nano 9K / GW1NR-9C) hardware safety, silicon 
 - **NEVER brick JTAG**: Keep `-use_jtag_as_gpio 0` in all Gowin Tcl scripts.
 - **Bank 3 Voltage Strictness**: `btn_s1_n` (Pin 4), `btn_s2_n` (Pin 3), `led_n[5:0]` (Pins 10–16), and internal SiP PSRAM signals MUST remain `LVCMOS18`.
 - **HDMI TMDS**: Always constrain TMDS pairs to `LVCMOS33D` driven via `OSER10` + `ELVDS_OBUF`.
-- **Internal 8 MB SiP PSRAM**: Use Gowin `PSRAM_Memory_Interface_HS_Top` (`W955D8MBYA`) with `CK0_SINGLE` + `CK1_DIFF`; derive `sys_clk` directly from `clk_out` (`memory_clk / 2`).
+- **Internal 8 MB SiP PSRAM**: Use Gowin `PSRAM_Memory_Interface_HS_Top` (`W955D8MBYA`) with `` `define clock_reverse ``, `CK0_SINGLE`, `CK1_DIFF`, and `C1_Reverse_Clk="true"` (Die 1 `p2-8`/`p2-7` differential clock is physically swapped on `GW1NR-LV9QN88PC6/I5`); derive `sys_clk` directly from `clk_out` (`memory_clk / 2`).
 - **1.14" ST7789V3 IPS Timing**: Drive SPI with **pure flip-flop logic at ≤ 18–24 MHz** (`sys_clk / 2`) rather than ODDR high-speed clocks; always preserve the verified Sipeed ST7789V3 init sequence, `CASET 40..279`, `RASET 53..187`, and `RST_N`/`SLPOUT` delays.
 
 ## 2. Locked Architecture & Feature Scope

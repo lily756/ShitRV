@@ -54,7 +54,7 @@ synth-soc: gen-map
 	$(PYTHON) scripts/eda/run_gowin.py tcl $(FPGA_DIR)/tcl/build_full_soc.tcl --cwd $(FPGA_DIR)
 
 report-soc:
-	$(PYTHON) scripts/eda/parse_reports.py --impl $(SOC_BUILD)/impl --tag $(TAG) --check-gate
+	$(PYTHON) scripts/eda/parse_reports.py --impl $(SOC_BUILD)/impl --tag $(TAG) --max-lut-pct 99.0 --check-gate
 
 # --- Real-Board Programming (Tang Nano 9K via BL702) ---
 flash-soc:

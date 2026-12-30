@@ -26,7 +26,8 @@ except ImportError:
 
 class PosixSerial:
     """Zero-dependency POSIX/macOS serial port supporting arbitrary baud rates via IOSSIOSPEED."""
-    IOSSIOSPEED = 0x80045402  # macOS <IOKit/serial/ioss.h>
+    IOSSIOSPEED_64 = 0x80085402  # macOS 64-bit _IOW('T', 2, speed_t) where sizeof(speed_t)==8
+    IOSSIOSPEED_32 = 0x80045402  # macOS 32-bit fallback
 
     def __init__(self, port: str, baudrate: int = 115200, timeout: float = 2.0):
         self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -41,6 +42,7 @@ class PosixSerial:
         attrs[6][termios.VTIME] = 0
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
         self.baudrate = baudrate
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
 
     @property
     def baudrate(self) -> int:
@@ -56,7 +58,10 @@ class PosixSerial:
             attrs[5] = std
             termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
         elif sys.platform == "darwin":
-            fcntl.ioctl(self.fd, self.IOSSIOSPEED, struct.pack("I", self._baud))
+            if struct.calcsize("L") == 8:
+                fcntl.ioctl(self.fd, self.IOSSIOSPEED_64, struct.pack("Q", self._baud))
+            else:
+                fcntl.ioctl(self.fd, self.IOSSIOSPEED_32, struct.pack("I", self._baud))
         else:
             raise ValueError(f"Unsupported custom baudrate {self._baud} without pyserial")
 
@@ -89,6 +94,11 @@ class PosixSerial:
 
     def flush(self):
         termios.tcdrain(self.fd)
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 def crc32(data: bytes) -> int:

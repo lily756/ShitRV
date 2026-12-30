@@ -17,21 +17,25 @@ Target Device: `GW1NR-LV9QN88PC6/I5` (`GW1NR-9C`: 8640 LUT4, 6480 FF, 26 BSRAM, 
 | 11 | 2026-12-30 03:58:03 | `final_linux_soc` | 8544 | 98.89% | 3524 | 22/26 | 0/20 | 2/2 | -1.762 | 0.487 | 47/0 | **FAIL** |
 | 12 | 2026-12-30 04:15:08 | `final_linux_soc_closed` | 8452 | 97.82% | 3492 | 22/26 | 0/20 | 2/2 | 0.816 | 0.527 | 0/0 | **FAIL** |
 | 13 | 2026-12-30 04:26:16 | `final_tapeout_v1` | 8452 | 97.82% | 3492 | 22/26 | 0/20 | 2/2 | 0.816 | 0.527 | 0/0 | **PASS** |
+| 14 | 2026-12-30 09:41:52 | `final_tapeout_v2` | 8452 | 97.82% | 3492 | 22/26 | 0/20 | 2/2 | 0.816 | 0.527 | 0/0 | **FAIL** |
+| 15 | 2026-12-30 09:53:15 | `final_tapeout_v3` | 8452 | 97.82% | 3492 | 22/26 | 0/20 | 2/2 | 0.816 | 0.527 | 0/0 | **PASS** |
+| 16 | 2026-12-30 10:04:17 | `diag_check` | 8452 | 97.82% | 3492 | 22/26 | 0/20 | 2/2 | 0.816 | 0.527 | 0/0 | **PASS** |
+| 17 | 2026-12-30 10:16:30 | `psram_tcmd_v1` | 8399 | 97.21% | 3472 | 22/26 | 0/20 | 2/2 | 1.243 | 0.453 | 0/0 | **PASS** |
 
 ## Latest Clock Domain Summary
 
 | Clock | Required (MHz) | Achieved Fmax (MHz) | Logic Levels |
 | :--- | :---: | :---: | :---: |
-| `xtal_27m` | 27.0 | 93.498 | 7 |
-| `sys_clk` | 36.0 | 37.089 | 12 |
-| `clk_pix` | 25.2 | 45.637 | 11 |
+| `xtal_27m` | 27.0 | 84.887 | 8 |
+| `sys_clk` | 36.0 | 37.686 | 16 |
+| `clk_pix` | 25.2 | 48.369 | 9 |
 
 ## Top Critical Setup Paths
 
 | # | Slack (ns) | Startpoint | Endpoint |
 | :---: | :---: | :--- | :--- |
-| 1 | 0.816 | `u_soc/u_core/u_rf/regs_b1_regs_b1_0_0_s0` | `u_soc/u_core/mem0_alu_res_25_s0` |
-| 2 | 1.28 | `u_soc/u_core/redirect_r_s0` | `u_soc/u_core/redirect_pc_r_6_s0` |
-| 3 | 1.326 | `u_soc/u_core/redirect_r_s0` | `u_soc/u_core/redirect_pc_r_7_s0` |
-| 4 | 1.337 | `u_soc/u_core/redirect_r_s0` | `u_soc/u_core/redirect_pc_r_5_s0` |
-| 5 | 1.394 | `u_soc/u_core/redirect_r_s0` | `u_soc/u_core/redirect_pc_r_4_s0` |
+| 1 | 1.243 | `u_soc/u_core/u_rf/regs_b1_regs_b1_0_0_s0` | `u_soc/u_core/u_dcache/s_wdata_19_s0` |
+| 2 | 1.287 | `u_soc/u_core/u_rf/regs_b1_regs_b1_0_0_s0` | `u_soc/u_core/u_dcache/s_wdata_10_s0` |
+| 3 | 1.317 | `u_soc/u_core/u_rf/regs_b1_regs_b1_0_0_s0` | `u_soc/u_core/u_dcache/s_wdata_6_s0` |
+| 4 | 1.319 | `u_soc/u_core/u_rf/regs_b1_regs_b1_0_0_s0` | `u_soc/u_core/u_dcache/s_wdata_29_s0` |
+| 5 | 1.424 | `u_soc/u_core/mem0_is_amo_s0` | `u_soc/u_core/redirect_pc_r_6_s0` |

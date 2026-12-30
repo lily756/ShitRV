@@ -1,18 +1,20 @@
-/* ZEP-RV32 Dual-Display Demo for 1.14" ST7789 IPS (/dev/fb1, 240x135 RGB565)
- * Runs independently alongside HDMI Linux fbcon Shell (/dev/fb0, 320x240 -> 640x480@60)
+/* ZEP-RV32 Dual-Display Demo for Secondary Display (/dev/fb1, auto-sized via ioctl)
+ * Default mapping: /dev/fb0 = 1.14" ST7789 IPS (240x135 fbcon Shell)
+ *                  /dev/fb1 = HDMI (320x240 -> 640x480@60 RGB565 Live Dashboard)
  * Zero external dependencies — compiles cleanly with musl libc!
  */
 #include <fcntl.h>
+#include <linux/fb.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define W 240
-#define H 135
-#define FB_BYTES (W * H * 2)
+static int fb_w = 320;
+static int fb_h = 240;
 
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
@@ -85,10 +87,10 @@ static const uint8_t font5x7[][5] = {
 };
 
 static void fill_rect(uint16_t *fb, int x0, int y0, int w, int h, uint16_t c) {
-    for (int y = y0; y < y0 + h && y < H; y++) {
+    for (int y = y0; y < y0 + h && y < fb_h; y++) {
         if (y < 0) continue;
-        uint16_t *row = fb + y * W;
-        for (int x = x0; x < x0 + w && x < W; x++) {
+        uint16_t *row = fb + y * fb_w;
+        for (int x = x0; x < x0 + w && x < fb_w; x++) {
             if (x >= 0) row[x] = c;
         }
     }
@@ -137,7 +139,13 @@ int main(int argc, char **argv) {
         perror("open /dev/fb1");
         return 1;
     }
-    uint16_t *fb = mmap(NULL, FB_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    struct fb_var_screeninfo vinfo;
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0 && vinfo.xres > 0 && vinfo.yres > 0) {
+        fb_w = (int)vinfo.xres;
+        fb_h = (int)vinfo.yres;
+    }
+    size_t fb_bytes = (size_t)fb_w * (size_t)fb_h * 2u;
+    uint16_t *fb = mmap(NULL, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fb == MAP_FAILED) {
         perror("mmap /dev/fb1");
         close(fd);
@@ -152,35 +160,46 @@ int main(int argc, char **argv) {
     uint16_t cyn  = RGB565(80, 230, 255);
     uint16_t brd  = RGB565(40, 180, 255);
 
-    fill_rect(fb, 0, 0, W, H, bg);
-    fill_rect(fb, 0, 0, W, 24, hdr);
-    fill_rect(fb, 0, 0, W, 2, brd);
-    fill_rect(fb, 0, H - 2, W, 2, brd);
-    fill_rect(fb, 0, 0, 2, H, brd);
-    fill_rect(fb, W - 2, 0, 2, H, brd);
-    draw_str(fb, 10, 5, "ZEP-RV32 LINUX 6.6", wht, hdr, 2);
+    int hdr_h = (fb_h >= 200) ? 34 : 24;
+    fill_rect(fb, 0, 0, fb_w, fb_h, bg);
+    fill_rect(fb, 0, 0, fb_w, hdr_h, hdr);
+    fill_rect(fb, 0, 0, fb_w, 2, brd);
+    fill_rect(fb, 0, fb_h - 2, fb_w, 2, brd);
+    fill_rect(fb, 0, 0, 2, fb_h, brd);
+    fill_rect(fb, fb_w - 2, 0, 2, fb_h, brd);
 
-    draw_str(fb, 10, 32, "CPU: RV32IMAC SV32 36MHZ", cyn, bg, 1);
-    draw_str(fb, 10, 44, "BUS: AMBA AXI4 + APB3", cyn, bg, 1);
-    draw_str(fb, 10, 56, "FB0: HDMI 640X480 SHELL", grn, bg, 1);
-    draw_str(fb, 10, 68, "FB1: IPS  240X135 LIVE", ylw, bg, 1);
+    int pad_x = (fb_w >= 300) ? 16 : 10;
+    int y_base = (fb_h >= 200) ? 48 : 32;
+    int y_step = (fb_h >= 200) ? 20 : 12;
+    int sc = (fb_w >= 300) ? 2 : 1;
+
+    draw_str(fb, pad_x, (hdr_h - 14) / 2, "ZEP-RV32 LINUX 6.6", wht, hdr, 2);
+
+    draw_str(fb, pad_x, y_base + 0 * y_step, "CPU: RV32IMAC SV32 36MHZ", cyn, bg, 1);
+    draw_str(fb, pad_x, y_base + 1 * y_step, "BUS: AMBA AXI4 + APB3", cyn, bg, 1);
+    draw_str(fb, pad_x, y_base + 2 * y_step, "FB0: IPS  240X135 SHELL", grn, bg, 1);
+    draw_str(fb, pad_x, y_base + 3 * y_step, "FB1: HDMI 640X480 LIVE", ylw, bg, 1);
 
     /* RGB gradient bar at bottom */
-    for (int x = 10; x < W - 10; x++) {
-        int p = (x - 10) * 255 / (W - 20);
+    int bar_h = (fb_h >= 200) ? 24 : 14;
+    int bar_y = fb_h - bar_h - 10;
+    for (int x = pad_x; x < fb_w - pad_x; x++) {
+        int p = (x - pad_x) * 255 / (fb_w - 2 * pad_x);
         uint16_t c = RGB565(p, 255 - p, (p * 2) & 0xFF);
-        fill_rect(fb, x, 114, 1, 14, c);
+        fill_rect(fb, x, bar_y, 1, bar_h, c);
     }
 
     int tick = 0;
+    int y_ram  = y_base + 4 * y_step + 6;
+    int y_stat = y_ram + (sc == 2 ? 22 : 14);
     for (;;) {
         unsigned long tot = 0, fre = 0;
         read_meminfo(&tot, &fre);
         char buf[48];
         snprintf(buf, sizeof(buf), "RAM:%luKB FREE:%luKB  ", tot, fre);
-        draw_str(fb, 10, 84, buf, wht, bg, 1);
+        draw_str(fb, pad_x, y_ram, buf, wht, bg, 1);
         snprintf(buf, sizeof(buf), "XIP FLASH + MUSL OK #%d  ", tick++);
-        draw_str(fb, 10, 98, buf, grn, bg, 1);
+        draw_str(fb, pad_x, y_stat, buf, grn, bg, 1);
         if (once) break;
         sleep(1);
     }

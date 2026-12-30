@@ -50,36 +50,36 @@
 
 		/* OpenSBI v1.5.1 auto-injects its own mmode_resv0/1 nodes at 0x8070_0000..0x8074_FFFF */
 
-		/* HDMI /dev/fb0 (320x240 RGB565, 2x hardware scaled to 640x480@60) */
-		fb0_hdmi_resv: framebuffer@807a0000 {
-			reg = <0x807a0000 0x00030000>;
-			no-map;
-		};
-
-		/* 1.14" ST7789 IPS /dev/fb1 (240x135 Landscape RGB565) */
-		fb1_ips_resv: framebuffer@807d0000 {
+		/* 1.14" ST7789 IPS /dev/fb0 (240x135 Landscape RGB565) */
+		fb0_ips_resv: framebuffer@807d0000 {
 			reg = <0x807d0000 0x00030000>;
 			no-map;
 		};
+
+		/* HDMI /dev/fb1 (320x240 RGB565, 2x hardware scaled to 640x480@60) */
+		fb1_hdmi_resv: framebuffer@807a0000 {
+			reg = <0x807a0000 0x00030000>;
+			no-map;
+		};
 	};
 
-	/* Dual Independent Framebuffers: /dev/fb0 (HDMI fbcon) + /dev/fb1 (1.14" ST7789 IPS) */
-	framebuffer_hdmi: framebuffer@807a0000 {
-		compatible = "simple-framebuffer";
-		reg = <0x807a0000 0x00025800>;
-		width = <320>;
-		height = <240>;
-		stride = <640>;
-		format = "r5g6b5";
-		status = "okay";
-	};
-
+	/* Dual Independent Framebuffers: /dev/fb0 (1.14" ST7789 IPS fbcon) + /dev/fb1 (HDMI 640x480@60) */
 	framebuffer_ips: framebuffer@807d0000 {
 		compatible = "simple-framebuffer";
 		reg = <0x807d0000 0x0000fd20>;
 		width = <240>;
 		height = <135>;
 		stride = <480>;
+		format = "r5g6b5";
+		status = "okay";
+	};
+
+	framebuffer_hdmi: framebuffer@807a0000 {
+		compatible = "simple-framebuffer";
+		reg = <0x807a0000 0x00025800>;
+		width = <320>;
+		height = <240>;
+		stride = <640>;
 		format = "r5g6b5";
 		status = "okay";
 	};

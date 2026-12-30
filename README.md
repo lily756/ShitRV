@@ -13,18 +13,18 @@
   - 裸板利用片内 **8 MB SiP PSRAM**（官方 Gowin `PSRAM_Memory_Interface_HS_Top`，72 MHz 内存时钟 → 36 MHz `sys_clk`）即可完整启动 Linux 6.6.75 + 双屏异显（开机后仍余 **4,520 KB** 可用内存）。
   - 预留 11-pin 扩展接口，外挂 **4× `ESP-PSRAM64H`（2-Rank × 8-bit Dual-QPI，支持字节级 RMW）** 自动扩展为 **40 MB 连续内存**（BootROM 自动探测 8 / 24 / 40 MB 并动态修补 DTB `/memory`，开机余 **37,036 KB**）。
 - **真双屏异显 (`/dev/fb0` + `/dev/fb1`)**：
-  - **HDMI (`/dev/fb0`)**：640×480@60 Hz（320×240 RGB565 2× 硬件缩放），运行 Linux `fbcon` 终端与彩色 Tux。
-  - **1.14" ST7789 IPS (`/dev/fb1`)**：240×135 RGB565 横屏，独立 PSRAM 帧缓冲 + 18 MHz 纯 FF 硬件自主刷新，运行独立仪表盘 `fb1_demo`。
+  - **1.14" ST7789 IPS (`/dev/fb0`)**：240×135 RGB565 横屏，独立 PSRAM 帧缓冲（`0x807D_0000`）+ 18 MHz 纯 FF 硬件自主刷新，默认承载 Linux `fbcon` 控制台、彩色 Tux 与交互式 Shell。
+  - **HDMI (`/dev/fb1`)**：640×480@60 Hz（`0x807A_0000`，320×240 RGB565 2× 硬件缩放），运行分辨率自适应实时仪表盘 `fb1_demo`。
 - **单根 USB-C 极简调试 (BL702)**：无需外接任何模块，板载 BL702 同时负责 FPGA JTAG 烧录与 UART0（Pin 17/18，支持 115200 bps 至 2.25 Mbps）Linux 控制台 + CRC32 高速固件烧录，带 **S2 / Pin 25 强制下载引脚**。
 
 ---
 
 ## 双屏异显仿真签核实拍 (Verilator Full-SoC)
 
-| HDMI `/dev/fb0` (Linux 6.6.75 `fbcon` + BusyBox) | 1.14" ST7789 IPS `/dev/fb1` (8 MB 裸板) | 1.14" ST7789 IPS `/dev/fb1` (40 MB 双内存) |
+| 1.14" ST7789 IPS `/dev/fb0` (Linux 6.6.75 `fbcon` + Tux) | HDMI `/dev/fb1` (8 MB 裸板实时仪表盘) | 40 MB 双内存模式 (`RAM: 39096KB`) |
 | :---: | :---: | :---: |
-| ![HDMI fb0](docs/images/linux_8mb_hdmi.png) | ![IPS fb1 8MB](docs/images/linux_8mb_ips.png) | ![IPS fb1 40MB](docs/images/linux_40mb_ips.png) |
-| 彩色 Tux + `BusyBox v1.36.1` 用户态启动 | `RAM: 6656KB  FREE: 4520KB` | `RAM: 39096KB  FREE: 37036KB` |
+| ![IPS fb0](docs/images/linux_swap_ips_fb0.png) | ![HDMI fb1](docs/images/linux_swap_hdmi_fb1.png) | ![40MB RAM](docs/images/linux_40mb_ips.png) |
+| 小屏 `/dev/fb0`：彩色 Tux + `fbcon` + BusyBox | 大屏 `/dev/fb1`：`RAM: 6656KB  FREE: 4428KB` | 外挂 32 MB 4× `ESP-PSRAM64H`：`FREE: 37036KB` |
 
 ---
 
@@ -108,7 +108,7 @@ flowchart LR
 | `0x000000` | `0x2000_0000` | 2.34 MB (≤3.68 MB) | Linux 6.6.75 `xipImage` (4 MB Sv32 对齐) | `.data+.bss` (755 KB) @ `0x8000_0000` |
 | `0x3B0000` | `0x203B_0000` | 259 KB (≤304 KB) | OpenSBI v1.5.1 `fw_jump.bin` | 拷贝至 `0x8070_0000` (1 MB NAPOT 对齐) |
 | `0x3FC000` | `0x203F_C000` | 2.6 KB (≤16 KB) | `zeprv_tangnano9k.dtb` | 拷贝并动态修补至 `0x8078_0000` |
-| — | — | 192 KB + 192 KB | 双屏硬件显存 (`no-map`) | `FB0` HDMI @ `0x807A_0000` · `FB1` IPS @ `0x807D_0000` |
+| — | — | 192 KB + 192 KB | 双屏硬件显存 (`no-map`) | `FB0` IPS @ `0x807D_0000` · `FB1` HDMI @ `0x807A_0000` |
 
 ---
 

@@ -77,8 +77,8 @@ module hdmi_scanout (
     logic [9:0]  h_cnt, v_cnt;
     logic        pix_fb_en_s0, pix_fb_en;
     logic        vsync_tog_pix;
-    logic [7:0]  req_row_pix;     // Next source row (0..239) needed by pixel side
-    logic        req_row_tog_pix; // Toggles once per 2 VGA lines (160 words = 640 bytes to fetch!)
+    logic        req_row0_pix, req_bank_pix; // Sequential row fetcher: eliminates 2x 18-bit row*20 adders!
+    logic        req_row_tog_pix;
     logic        vblank_pix;
 
     always_ff @(posedge pix_clk or negedge pix_rst_n) begin
@@ -88,7 +88,8 @@ module hdmi_scanout (
             pix_fb_en_s0    <= 1'b0;
             pix_fb_en       <= 1'b0;
             vsync_tog_pix   <= 1'b0;
-            req_row_pix     <= 8'd0;
+            req_row0_pix    <= 1'b0;
+            req_bank_pix    <= 1'b0;
             req_row_tog_pix <= 1'b0;
             vblank_pix      <= 1'b0;
         end else begin
@@ -113,13 +114,15 @@ module hdmi_scanout (
                 vsync_tog_pix <= ~vsync_tog_pix;
 
             // Pre-fetch row 0 during last blanking line (v_cnt == V_TOTAL - 1)
-            // and pre-fetch row (v_cnt[8:1] + 1) at start of every even active line!
+            // and pre-fetch next sequential row at start of every even active line!
             if (h_cnt == 10'd0) begin
                 if (v_cnt == 10'(V_TOTAL - 1)) begin
-                    req_row_pix     <= 8'd0;
+                    req_row0_pix    <= 1'b1;
+                    req_bank_pix    <= 1'b0;
                     req_row_tog_pix <= ~req_row_tog_pix;
                 end else if (v_cnt < 10'(V_ACTIVE - 2) && v_cnt[0] == 1'b0) begin
-                    req_row_pix     <= v_cnt[8:1] + 8'd1;
+                    req_row0_pix    <= 1'b0;
+                    req_bank_pix    <= ~v_cnt[1];
                     req_row_tog_pix <= ~req_row_tog_pix;
                 end
             end
@@ -136,20 +139,18 @@ module hdmi_scanout (
         pix_word_q <= line_ram[pix_raddr];
     end
 
-    // Pipeline h_cnt[1], de, hsync, vsync by 1 cycle to align with BSRAM synchronous read!
+    // Pipeline h_cnt[1], h_cnt[9:7], de, hsync, vsync by 1 cycle to align with BSRAM synchronous read!
     logic       de_d1, hs_d1, vs_d1, half_d1;
-    logic [9:0] h_d1, v_d1;
+    logic [2:0] cb_bar_d1;
     always_ff @(posedge pix_clk or negedge pix_rst_n) begin
         if (!pix_rst_n) begin
-            de_d1 <= 1'b0; hs_d1 <= 1'b1; vs_d1 <= 1'b1; half_d1 <= 1'b0;
-            h_d1  <= 10'd0; v_d1 <= 10'd0;
+            de_d1 <= 1'b0; hs_d1 <= 1'b1; vs_d1 <= 1'b1; half_d1 <= 1'b0; cb_bar_d1 <= 3'd0;
         end else begin
-            de_d1   <= (h_cnt < 10'(H_ACTIVE)) && (v_cnt < 10'(V_ACTIVE));
-            hs_d1   <= !((h_cnt >= 10'(H_ACTIVE + H_FP)) && (h_cnt < 10'(H_ACTIVE + H_FP + H_SYNC)));
-            vs_d1   <= !((v_cnt >= 10'(V_ACTIVE + V_FP)) && (v_cnt < 10'(V_ACTIVE + V_FP + V_SYNC)));
-            half_d1 <= h_cnt[1];
-            h_d1    <= h_cnt;
-            v_d1    <= v_cnt;
+            de_d1     <= (h_cnt < 10'(H_ACTIVE)) && (v_cnt < 10'(V_ACTIVE));
+            hs_d1     <= !((h_cnt >= 10'(H_ACTIVE + H_FP)) && (h_cnt < 10'(H_ACTIVE + H_FP + H_SYNC)));
+            vs_d1     <= !((v_cnt >= 10'(V_ACTIVE + V_FP)) && (v_cnt < 10'(V_ACTIVE + V_FP + V_SYNC)));
+            half_d1   <= h_cnt[1];
+            cb_bar_d1 <= h_cnt[9:7];
         end
     end
 
@@ -161,7 +162,7 @@ module hdmi_scanout (
     // Built-in Colorbar Fallback when FB_EN == 0 (clean boot splash before Linux fbcon!)
     logic [7:0] cb_r, cb_g, cb_b;
     always_comb begin
-        case (h_d1[9:7])
+        case (cb_bar_d1)
             3'd0: begin cb_r = 8'hFF; cb_g = 8'hFF; cb_b = 8'hFF; end
             3'd1: begin cb_r = 8'hFF; cb_g = 8'hFF; cb_b = 8'h00; end
             3'd2: begin cb_r = 8'h00; cb_g = 8'hFF; cb_b = 8'hFF; end
@@ -182,8 +183,7 @@ module hdmi_scanout (
     // System Clock Domain: AXI4 M0 Burst Line Fetcher (160 words = 20 x 8-word bursts/row)
     // -------------------------------------------------------------------------
     logic [2:0] vs_sync, row_tog_sync;
-    logic [1:0] vb_sync;
-    logic [7:0] req_row_s0, req_row_s1;
+    logic [1:0] vb_sync, row0_sync, bank_sync;
 
     wire vs_pulse  = vs_sync[2] ^ vs_sync[1];
     wire row_pulse = row_tog_sync[2] ^ row_tog_sync[1];
@@ -217,8 +217,8 @@ module hdmi_scanout (
             vs_sync       <= 3'd0;
             row_tog_sync  <= 3'd0;
             vb_sync       <= 2'd0;
-            req_row_s0    <= 8'd0;
-            req_row_s1    <= 8'd0;
+            row0_sync     <= 2'd0;
+            bank_sync     <= 2'd0;
             dma_st        <= DMA_IDLE;
             wr_bank       <= 1'b0;
             wr_word_idx   <= 8'd0;
@@ -227,8 +227,8 @@ module hdmi_scanout (
             vs_sync      <= {vs_sync[1:0], vsync_tog_pix};
             row_tog_sync <= {row_tog_sync[1:0], req_row_tog_pix};
             vb_sync      <= {vb_sync[0], vblank_pix};
-            req_row_s0   <= req_row_pix;
-            req_row_s1   <= req_row_s0;
+            row0_sync    <= {row0_sync[0], req_row0_pix};
+            bank_sync    <= {bank_sync[0], req_bank_pix};
 
             if (vs_pulse) vsync_irq_r <= 1'b1;
 
@@ -244,10 +244,9 @@ module hdmi_scanout (
             case (dma_st)
                 DMA_IDLE: begin
                     if (row_pulse && fb_en_r) begin
-                        // Row 32B-line offset = row * 20 = (row * 16) + (row * 4) (18-bit add!)
-                        wr_bank     <= req_row_s1[0];
+                        wr_bank     <= bank_sync[1];
                         wr_word_idx <= 8'd0;
-                        cur_ar_hi   <= fb_base_hi + {6'd0, req_row_s1, 4'd0} + {8'd0, req_row_s1, 2'd0};
+                        if (row0_sync[1]) cur_ar_hi <= fb_base_hi;
                         dma_st      <= DMA_AR;
                     end
                 end
@@ -258,14 +257,12 @@ module hdmi_scanout (
 
                 DMA_R: begin
                     if (m_axi_rvalid) begin
+                        if (m_axi_rlast) cur_ar_hi <= cur_ar_hi + 18'd1;
                         if (wr_word_idx == 8'd159) begin
                             dma_st <= DMA_IDLE;
                         end else begin
                             wr_word_idx <= wr_word_idx + 8'd1;
-                            if (m_axi_rlast) begin
-                                cur_ar_hi <= cur_ar_hi + 18'd1;
-                                dma_st    <= DMA_AR;
-                            end
+                            if (m_axi_rlast) dma_st <= DMA_AR;
                         end
                     end
                 end

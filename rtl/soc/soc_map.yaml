@@ -37,13 +37,6 @@ axi4_slaves:
     cacheable: true
     readonly: false
     desc: "8 MB Embedded SiP PSRAM (FB0 + FB1 + Kernel Hot Area)"
-  - name: psram_ext
-    idx: 4
-    base: 0x80800000
-    size: 0x02000000
-    cacheable: true
-    readonly: false
-    desc: "32 MB External 4x ESP-PSRAM64H (2-Rank x 8-bit Dual-QPI)"
 
 apb3_slaves:
   - name: clint
@@ -76,50 +69,37 @@ apb3_slaves:
     size: 0x00001000
     irq: 3
     desc: "32-bit GPIO with edge IRQ (LEDs, S2, Header IO)"
-  - name: adv_timer
-    idx: 5
-    base: 0x10003000
-    size: 0x00001000
-    irq: 4
-    irq_alt: 5
-    desc: "Advanced Timer (32b prescaler, 4-ch PWM/dead-time/cap/cmp)"
   - name: spi0_xip_ctrl
-    idx: 6
+    idx: 5
     base: 0x10004000
     size: 0x00001000
     irq: 11
-    desc: "SPI0 Flash Command / 0x3B XIP / 32B Prefetcher Control"
+    desc: "SPI0 Flash Command / 0xBB Dual-I/O CRM XIP Control"
   - name: spi1_sd
-    idx: 7
+    idx: 6
     base: 0x10005000
     size: 0x00001000
     irq: 6
     desc: "Onboard TF Card SPI Controller (Linux mmc_spi)"
   - name: spi2_lcd
-    idx: 8
+    idx: 7
     base: 0x10006000
     size: 0x00001000
     irq: 7
-    desc: "1.14in ST7789 IPS 60fps Autonomous ODDR Scanout Controller"
+    desc: "1.14in ST7789 IPS Autonomous Scanout Controller (ips_dirty)"
   - name: dma
-    idx: 9
+    idx: 8
     base: 0x10008000
     size: 0x00001000
     irq: 8
     irq_alt: 9
-    desc: "2-Channel AXI4 DMA Engine"
+    desc: "AXI4 Burst DMA Engine (LVGL / Memcpy)"
   - name: disp_ctrl
-    idx: 10
+    idx: 9
     base: 0x10009000
     size: 0x00001000
     irq: 10
-    desc: "HDMI Scanout Engine Control (FB0 base, mode, VSync IRQ)"
-  - name: psram_ext_ctrl
-    idx: 11
-    base: 0x1000A000
-    size: 0x00001000
-    irq: 0
-    desc: "External 4x ESP-PSRAM64H Speed/Phase/ID Control Registers"
+    desc: "HDMI Scanout Engine Control (FB1 base, mode, VSync IRQ)"
 
 memory_regions:
   fb0_hdmi_base: 0x807A0000

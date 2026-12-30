@@ -4,8 +4,8 @@
 `define SOC_CFG_PKG_SV
 
 package soc_cfg_pkg;
-  localparam int unsigned N_AXI_SLAVES = 5;
-  localparam int unsigned N_APB_SLAVES = 12;
+  localparam int unsigned N_AXI_SLAVES = 4;
+  localparam int unsigned N_APB_SLAVES = 10;
   localparam int unsigned N_PLIC_IRQS  = 16;
 
   // AXI4 Slave Indices
@@ -13,22 +13,19 @@ package soc_cfg_pkg;
   localparam int unsigned AXI_S_APB_BRIDGE     = 1;
   localparam int unsigned AXI_S_FLASH_XIP      = 2;
   localparam int unsigned AXI_S_PSRAM_INT      = 3;
-  localparam int unsigned AXI_S_PSRAM_EXT      = 4;
 
   // AXI4 Slave Base/Mask Tables
   localparam logic [31:0] AXI_BASE [0:N_AXI_SLAVES-1] = '{
     32'h00000000, // bootrom
     32'h02000000, // apb_bridge
     32'h20000000, // flash_xip
-    32'h80000000, // psram_int
-    32'h80800000 // psram_ext
+    32'h80000000 // psram_int
   };
   localparam logic [31:0] AXI_SIZE [0:N_AXI_SLAVES-1] = '{
     32'h00001000, // bootrom
     32'h10000000, // apb_bridge
     32'h00400000, // flash_xip
-    32'h00800000, // psram_int
-    32'h02000000 // psram_ext
+    32'h00800000 // psram_int
   };
 
   // APB3 Slave Indices
@@ -37,13 +34,11 @@ package soc_cfg_pkg;
   localparam int unsigned APB_S_UART0          = 2;
   localparam int unsigned APB_S_SYS_CTRL       = 3;
   localparam int unsigned APB_S_GPIO           = 4;
-  localparam int unsigned APB_S_ADV_TIMER      = 5;
-  localparam int unsigned APB_S_SPI0_XIP_CTRL  = 6;
-  localparam int unsigned APB_S_SPI1_SD        = 7;
-  localparam int unsigned APB_S_SPI2_LCD       = 8;
-  localparam int unsigned APB_S_DMA            = 9;
-  localparam int unsigned APB_S_DISP_CTRL      = 10;
-  localparam int unsigned APB_S_PSRAM_EXT_CTRL = 11;
+  localparam int unsigned APB_S_SPI0_XIP_CTRL  = 5;
+  localparam int unsigned APB_S_SPI1_SD        = 6;
+  localparam int unsigned APB_S_SPI2_LCD       = 7;
+  localparam int unsigned APB_S_DMA            = 8;
+  localparam int unsigned APB_S_DISP_CTRL      = 9;
 
   localparam logic [31:0] APB_BASE [0:N_APB_SLAVES-1] = '{
     32'h02000000, // clint
@@ -51,13 +46,11 @@ package soc_cfg_pkg;
     32'h10000000, // uart0
     32'h10001000, // sys_ctrl
     32'h10002000, // gpio
-    32'h10003000, // adv_timer
     32'h10004000, // spi0_xip_ctrl
     32'h10005000, // spi1_sd
     32'h10006000, // spi2_lcd
     32'h10008000, // dma
-    32'h10009000, // disp_ctrl
-    32'h1000A000 // psram_ext_ctrl
+    32'h10009000 // disp_ctrl
   };
   localparam logic [31:0] APB_SIZE [0:N_APB_SLAVES-1] = '{
     32'h00010000, // clint
@@ -65,13 +58,11 @@ package soc_cfg_pkg;
     32'h00001000, // uart0
     32'h00001000, // sys_ctrl
     32'h00001000, // gpio
-    32'h00001000, // adv_timer
     32'h00001000, // spi0_xip_ctrl
     32'h00001000, // spi1_sd
     32'h00001000, // spi2_lcd
     32'h00001000, // dma
-    32'h00001000, // disp_ctrl
-    32'h00001000 // psram_ext_ctrl
+    32'h00001000 // disp_ctrl
   };
 
   // Reserved Framebuffer & Flash Partition Addresses

@@ -146,41 +146,28 @@ package zeprv_pkg;
     localparam logic [11:0] CSR_MHARTID    = 12'hF14;
 
     // -------------------------------------------------------------------------
-    // 64 MB Single-BSRAM Prefix-Encoded Physical Cache Tag (15-bit Tag)
-    // Fits 2 ways x (Valid[1] + Dirty[1] + Tag[15]) + LRU[1] = 35 bits <= 36-bit BSRAM!
-    //   tag[14] == 1       -> Main RAM (0x8000_0000..0x83FF_FFFF, 64 MB): PA[25:12]
-    //   tag[14:13] == 2'b01-> Flash XIP (0x2000_0000..0x203F_FFFF, 4 MB): PA[21:12]
-    //   tag[14:13] == 2'b00-> BootROM   (0x0000_0000..0x0000_0FFF, 4 KB)
+    // 8 MB RAM + 4 MB Flash Single-BSRAM Prefix-Encoded Physical Cache Tag (13-bit Tag)
+    //   tag[12] == 1       -> Main RAM  (0x8000_0000..0x807F_FFFF, 8 MB): PA[22:12]
+    //   tag[12:11] == 2'b01-> Flash XIP (0x2000_0000..0x203F_FFFF, 4 MB): PA[21:12]
+    //   tag[12:11] == 2'b00-> BootROM   (0x0000_0000..0x0000_0FFF, 4 KB)
     // -------------------------------------------------------------------------
     function automatic logic is_cacheable_pa(input logic [31:0] pa);
-        // Reserved framebuffers 0x807A_0000..0x807F_FFFF are uncached (pure bit-mask: 5 LUTs vs 64 ALUs!)
+        // Reserved framebuffers 0x807A_0000..0x807F_FFFF are uncached (pure bit-mask: 5 LUTs!)
         if ((pa[31:19] == 13'h100F) && (pa[18:17] != 2'b00))
             return 1'b0;
-        if (pa[31:26] == 6'b100000)      // 0x8000_0000..0x83FF_FFFF (64 MB RAM)
+        if (pa[31:23] == 9'b1000_0000_0)   // 0x8000_0000..0x807F_FFFF (8 MB SiP PSRAM)
             return 1'b1;
         if (pa[31:22] == 10'b0010_0000_00) // 0x2000_0000..0x203F_FFFF (4 MB Flash XIP)
             return 1'b1;
-        if (pa[31:12] == 20'h00000)      // 0x0000_0000..0x0000_0FFF (4 KB BootROM)
+        if (pa[31:12] == 20'h00000)        // 0x0000_0000..0x0000_0FFF (4 KB BootROM)
             return 1'b1;
         return 1'b0;
     endfunction
 
-    function automatic logic [14:0] encode_ctag(input logic [31:0] pa);
-        if (pa[31:26] == 6'b100000)
-            return {1'b1, pa[25:12]};
-        else if (pa[31:22] == 10'b0010_0000_00)
-            return {2'b01, 3'b000, pa[21:12]};
-        else
-            return 15'd0;
-    endfunction
-
-    function automatic logic [31:0] decode_ctag_pa(input logic [14:0] tag, input logic [11:0] page_off);
-        if (tag[14])
-            return {6'b100000, tag[13:0], page_off};
-        else if (tag[13])
-            return {10'b0010_0000_00, tag[9:0], page_off};
-        else
-            return {20'h00000, page_off};
+    // Zero-gate cacheable tag encoding (exact for BootROM 0x0000_0xxx, Flash 0x20xx_xxxx, PSRAM 0x80xx_xxxx;
+    // uncacheable addresses have is_cacheable_pa==0 so tag is don't-care):
+    function automatic logic [12:0] encode_ctag(input logic [31:0] pa);
+        return {pa[31], pa[29], pa[22:12]};
     endfunction
 
     // -------------------------------------------------------------------------
@@ -228,6 +215,135 @@ package zeprv_pkg;
             ALU_PASS: return b;
             default:  return 32'd0;
         endcase
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // RV32C (16-bit Compressed ISA) -> {illegal, inst32} Pure Combinational Decoder
+    // Inlined as package function so GowinSynthesis never sweeps a wrapper module (0 NL0002 WARN!)
+    // -------------------------------------------------------------------------
+    function automatic logic [32:0] decode_rvc(input logic [15:0] c_inst);
+        logic [1:0]  q;
+        logic [2:0]  funct3;
+        logic [4:0]  rd_p, rs1_p, rs2_p, rd_full, rs2_full;
+        logic [9:0]  nzuimm_addi4spn, imm_addi16sp;
+        logic [6:0]  uimm_lwsw;
+        logic [5:0]  imm6;
+        logic [11:0] imm_j;
+        logic [8:0]  imm_b;
+        logic [7:0]  uimm_lwsp, uimm_swsp;
+        logic [31:0] inst32;
+        logic        illegal;
+
+        q               = c_inst[1:0];
+        funct3          = c_inst[15:13];
+        rd_p            = {2'b01, c_inst[4:2]};
+        rs1_p           = {2'b01, c_inst[9:7]};
+        rs2_p           = {2'b01, c_inst[4:2]};
+        rd_full         = c_inst[11:7];
+        rs2_full        = c_inst[6:2];
+        nzuimm_addi4spn = {c_inst[10:7], c_inst[12:11], c_inst[5], c_inst[6], 2'b00};
+        uimm_lwsw       = {c_inst[5], c_inst[12:10], c_inst[6], 2'b00};
+        imm6            = {c_inst[12], c_inst[6:2]};
+        imm_j           = {c_inst[12], c_inst[8], c_inst[10:9], c_inst[6], c_inst[7],
+                           c_inst[2], c_inst[11], c_inst[5:3], 1'b0};
+        imm_b           = {c_inst[12], c_inst[6:5], c_inst[2], c_inst[11:10], c_inst[4:3], 1'b0};
+        imm_addi16sp    = {c_inst[12], c_inst[4:3], c_inst[5], c_inst[2], c_inst[6], 4'b0000};
+        uimm_lwsp       = {c_inst[3:2], c_inst[12], c_inst[6:4], 2'b00};
+        uimm_swsp       = {c_inst[8:7], c_inst[12:9], 2'b00};
+
+        inst32  = 32'h0000_0013;
+        illegal = 1'b0;
+
+        case (q)
+            2'b00: begin
+                case (funct3)
+                    3'b000: begin
+                        if (nzuimm_addi4spn == 10'd0) illegal = 1'b1;
+                        inst32 = {2'b00, nzuimm_addi4spn, 5'd2, 3'b000, rd_p, 7'b0010011};
+                    end
+                    3'b010: inst32 = {5'b00000, uimm_lwsw, rs1_p, 3'b010, rd_p, 7'b0000011};
+                    3'b110: inst32 = {5'b00000, uimm_lwsw[6:5], rs2_p, rs1_p, 3'b010, uimm_lwsw[4:0], 7'b0100011};
+                    default: illegal = 1'b1;
+                endcase
+            end
+            2'b01: begin
+                case (funct3)
+                    3'b000: inst32 = {{6{imm6[5]}}, imm6, rd_full, 3'b000, rd_full, 7'b0010011};
+                    3'b001: inst32 = {imm_j[11], imm_j[10:1], imm_j[11], {8{imm_j[11]}}, 5'd1, 7'b1101111};
+                    3'b010: inst32 = {{6{imm6[5]}}, imm6, 5'd0, 3'b000, rd_full, 7'b0010011};
+                    3'b011: begin
+                        if (rd_full == 5'd2) begin
+                            if (imm_addi16sp == 10'd0) illegal = 1'b1;
+                            inst32 = {{2{imm_addi16sp[9]}}, imm_addi16sp, 5'd2, 3'b000, 5'd2, 7'b0010011};
+                        end else begin
+                            if (imm6 == 6'd0) illegal = 1'b1;
+                            inst32 = {{14{imm6[5]}}, imm6, rd_full, 7'b0110111};
+                        end
+                    end
+                    3'b100: begin
+                        case (c_inst[11:10])
+                            2'b00: begin
+                                if (c_inst[12]) illegal = 1'b1;
+                                inst32 = {7'b0000000, c_inst[6:2], rs1_p, 3'b101, rs1_p, 7'b0010011};
+                            end
+                            2'b01: begin
+                                if (c_inst[12]) illegal = 1'b1;
+                                inst32 = {7'b0100000, c_inst[6:2], rs1_p, 3'b101, rs1_p, 7'b0010011};
+                            end
+                            2'b10: inst32 = {{6{imm6[5]}}, imm6, rs1_p, 3'b111, rs1_p, 7'b0010011};
+                            2'b11: begin
+                                if (c_inst[12]) begin
+                                    illegal = 1'b1;
+                                end else begin
+                                    case (c_inst[6:5])
+                                        2'b00: inst32 = {7'b0100000, rs2_p, rs1_p, 3'b000, rs1_p, 7'b0110011};
+                                        2'b01: inst32 = {7'b0000000, rs2_p, rs1_p, 3'b100, rs1_p, 7'b0110011};
+                                        2'b10: inst32 = {7'b0000000, rs2_p, rs1_p, 3'b110, rs1_p, 7'b0110011};
+                                        2'b11: inst32 = {7'b0000000, rs2_p, rs1_p, 3'b111, rs1_p, 7'b0110011};
+                                    endcase
+                                end
+                            end
+                        endcase
+                    end
+                    3'b101: inst32 = {imm_j[11], imm_j[10:1], imm_j[11], {8{imm_j[11]}}, 5'd0, 7'b1101111};
+                    3'b110: inst32 = {imm_b[8], {2{imm_b[8]}}, imm_b[8:5], 5'd0, rs1_p, 3'b000, imm_b[4:1], imm_b[8], 7'b1100011};
+                    3'b111: inst32 = {imm_b[8], {2{imm_b[8]}}, imm_b[8:5], 5'd0, rs1_p, 3'b001, imm_b[4:1], imm_b[8], 7'b1100011};
+                endcase
+            end
+            2'b10: begin
+                case (funct3)
+                    3'b000: begin
+                        if (c_inst[12]) illegal = 1'b1;
+                        inst32 = {7'b0000000, c_inst[6:2], rd_full, 3'b001, rd_full, 7'b0010011};
+                    end
+                    3'b010: begin
+                        if (rd_full == 5'd0) illegal = 1'b1;
+                        inst32 = {4'b0000, uimm_lwsp, 5'd2, 3'b010, rd_full, 7'b0000011};
+                    end
+                    3'b100: begin
+                        if (!c_inst[12]) begin
+                            if (rs2_full == 5'd0) begin
+                                if (rd_full == 5'd0) illegal = 1'b1;
+                                inst32 = {12'd0, rd_full, 3'b000, 5'd0, 7'b1100111};
+                            end else begin
+                                inst32 = {7'b0000000, rs2_full, 5'd0, 3'b000, rd_full, 7'b0110011};
+                            end
+                        end else begin
+                            if (rs2_full == 5'd0) begin
+                                if (rd_full == 5'd0) inst32 = 32'h0010_0073;
+                                else                 inst32 = {12'd0, rd_full, 3'b000, 5'd1, 7'b1100111};
+                            end else begin
+                                inst32 = {7'b0000000, rs2_full, rd_full, 3'b000, rd_full, 7'b0110011};
+                            end
+                        end
+                    end
+                    3'b110: inst32 = {4'b0000, uimm_swsp[7:5], rs2_full, 5'd2, 3'b010, uimm_swsp[4:0], 7'b0100011};
+                    default: illegal = 1'b1;
+                endcase
+            end
+            default: ;
+        endcase
+        return {illegal, inst32};
     endfunction
 
 endpackage

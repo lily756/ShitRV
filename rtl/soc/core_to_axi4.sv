@@ -1,4 +1,5 @@
-// Core Unified Burst Bus -> Standard AMBA AXI4 Master Bridge (~55 LUT4)
+// Core Unified Burst Bus -> Standard AMBA AXI4 Master Bridge (~65 LUT4)
+// Supports both 1..8-word INCR Burst Reads AND 1..8-word INCR Burst Writes (for 32B WB D$ evictions!)
 module core_to_axi4 (
     input  logic        clk,
     input  logic        rst_n,
@@ -46,16 +47,15 @@ module core_to_axi4 (
     input  logic [1:0]  m_axi_rresp,
     input  logic        m_axi_rlast
 );
-    typedef enum logic [2:0] {
+    typedef enum logic [1:0] {
         ST_IDLE,
         ST_RD_WAIT,
         ST_WR_DATA,
         ST_WR_RESP
     } st_t;
 
-    st_t         st;
-    logic [31:0] wdata_r;
-    logic [3:0]  wstrb_r;
+    st_t        st;
+    logic [2:0] wrem_r;
 
     assign m_axi_awvalid = (st == ST_IDLE) && bus_req_i &&  bus_we_i;
     assign m_axi_awaddr  = bus_addr_i;
@@ -63,11 +63,11 @@ module core_to_axi4 (
     assign m_axi_awsize  = 3'b010; // 4 bytes
     assign m_axi_awburst = 2'b01;  // INCR
 
-    // Drive W channel on same cycle as AW if accepted, or hold in ST_WR_DATA
-    assign m_axi_wvalid  = (st == ST_WR_DATA) || ((st == ST_IDLE) && bus_req_i && bus_we_i && m_axi_awready);
-    assign m_axi_wdata   = (st == ST_WR_DATA) ? wdata_r : bus_wdata_i;
-    assign m_axi_wstrb   = (st == ST_WR_DATA) ? wstrb_r : bus_wstrb_i;
-    assign m_axi_wlast   = 1'b1; // zeprv_core issues single-word writes (WB streams 1w at a time)
+    // Stream write beats cleanly from bus_wdata_i/bus_wstrb_i in ST_WR_DATA!
+    assign m_axi_wvalid  = (st == ST_WR_DATA);
+    assign m_axi_wdata   = bus_wdata_i;
+    assign m_axi_wstrb   = bus_wstrb_i;
+    assign m_axi_wlast   = (wrem_r == 3'd0);
     assign m_axi_bready  = (st == ST_WR_RESP);
 
     assign m_axi_arvalid = (st == ST_IDLE) && bus_req_i && !bus_we_i;
@@ -78,25 +78,26 @@ module core_to_axi4 (
     assign m_axi_rready  = (st == ST_RD_WAIT);
 
     assign bus_gnt_o     = (st == ST_IDLE) && bus_req_i && (bus_we_i ? m_axi_awready : m_axi_arready);
-    assign bus_rvalid_o  = ((st == ST_RD_WAIT) && m_axi_rvalid) || ((st == ST_WR_RESP) && m_axi_bvalid);
+    // Pulse bus_rvalid_o on beats 0..len-1 as W handshakes, and on beat len when B completes!
+    assign bus_rvalid_o  = ((st == ST_RD_WAIT) && m_axi_rvalid) ||
+                           ((st == ST_WR_DATA) && m_axi_wready && (wrem_r != 3'd0)) ||
+                           ((st == ST_WR_RESP) && m_axi_bvalid);
     assign bus_rdata_o   = m_axi_rdata;
     assign bus_err_o     = ((st == ST_RD_WAIT) && m_axi_rvalid && (m_axi_rresp != 2'b00)) ||
                            ((st == ST_WR_RESP) && m_axi_bvalid && (m_axi_bresp != 2'b00));
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            st      <= ST_IDLE;
-            wdata_r <= 32'd0;
-            wstrb_r <= 4'd0;
+            st     <= ST_IDLE;
+            wrem_r <= 3'd0;
         end else begin
             case (st)
                 ST_IDLE: begin
                     if (bus_req_i) begin
                         if (bus_we_i) begin
                             if (m_axi_awready) begin
-                                wdata_r <= bus_wdata_i;
-                                wstrb_r <= bus_wstrb_i;
-                                st      <= m_axi_wready ? ST_WR_RESP : ST_WR_DATA;
+                                wrem_r <= bus_len_i;
+                                st     <= ST_WR_DATA;
                             end
                         end else begin
                             if (m_axi_arready) begin
@@ -110,14 +111,15 @@ module core_to_axi4 (
                         st <= ST_IDLE;
                 end
                 ST_WR_DATA: begin
-                    if (m_axi_wready)
-                        st <= ST_WR_RESP;
+                    if (m_axi_wready) begin
+                        if (wrem_r == 3'd0) st <= ST_WR_RESP;
+                        else                wrem_r <= wrem_r - 3'd1;
+                    end
                 end
                 ST_WR_RESP: begin
                     if (m_axi_bvalid)
                         st <= ST_IDLE;
                 end
-                default: st <= ST_IDLE;
             endcase
         end
     end

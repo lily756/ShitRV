@@ -3,7 +3,7 @@ OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
 MEMORY {
-    ROM (rx)  : ORIGIN = 0x00000000, LENGTH = 4K
+    ROM (rx)  : ORIGIN = 0x00000000, LENGTH = 2K
     RAM (rwx) : ORIGIN = 0x8079E000, LENGTH = 8K
 }
 
@@ -22,6 +22,7 @@ SECTIONS {
     } > RAM
 
     /DISCARD/ : {
+        *(.note*)
         *(.eh_frame*)
         *(.comment*)
         *(.riscv.attributes*)

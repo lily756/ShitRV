@@ -21,7 +21,7 @@
 #include "verilated.h"
 
 // -----------------------------------------------------------------------------
-// 1. 4 MB P25Q32U SPI Flash Model (0x3B Dual-Output XIP + Command Mode)
+// 1. 4 MB P25Q32H SPI Flash Model (0x3B Dual-Out + 0xBB Dual-I/O CRM + Cmd Mode)
 // -----------------------------------------------------------------------------
 struct FlashModel {
     std::vector<uint8_t> mem;
@@ -30,7 +30,10 @@ struct FlashModel {
     int  bit_cnt = 0;
     uint8_t cmd = 0;
     uint32_t addr = 0;
+    uint8_t mode_byte = 0;
     bool wren = false;
+    bool crm_active = false;
+    bool dual_addr = false;
     bool dual_out = false;
     uint8_t shift_in = 0;
     uint8_t tx_byte = 0xFF;
@@ -48,7 +51,7 @@ struct FlashModel {
 
     uint8_t get_resp_byte(uint32_t byte_idx) {
         if (cmd == 0x9F) {
-            if (byte_idx == 1) return 0x85; // Puya P25Q32U
+            if (byte_idx == 1) return 0x85; // Puya P25Q32H
             if (byte_idx == 2) return 0x60;
             if (byte_idx == 3) return 0x16;
             return 0xFF;
@@ -65,7 +68,7 @@ struct FlashModel {
         return 0xFF;
     }
 
-    void tick(bool cs_n, bool sclk, bool io0_in, bool io0_oe) {
+    void tick(bool cs_n, bool sclk, bool io0_in, bool io0_oe, bool io1_in, bool io1_oe) {
         if (cs_n) {
             if (!prev_cs && cmd == 0x20 && wren) {
                 uint32_t sec = addr & ~0xFFFu;
@@ -74,10 +77,17 @@ struct FlashModel {
                 wren = false;
             }
             if (!prev_cs && cmd == 0x02) wren = false;
-            bit_cnt = 0; cmd = 0; addr = 0; dual_out = false;
+            bit_cnt = 0; cmd = crm_active ? 0xBB : 0; addr = 0; mode_byte = 0;
+            dual_addr = crm_active; dual_out = false;
             io0_out = 1; io1_out = 1;
             prev_cs = true; prev_clk = sclk;
             return;
+        }
+        if (prev_cs) {
+            // Fresh CS# assertion
+            bit_cnt = 0; addr = 0; mode_byte = 0; dual_out = false;
+            if (crm_active) { cmd = 0xBB; dual_addr = true; }
+            else            { cmd = 0;    dual_addr = false; }
         }
         prev_cs = false;
 
@@ -86,13 +96,31 @@ struct FlashModel {
         prev_clk = sclk;
 
         if (rise) {
-            if (!dual_out) {
+            if (dual_addr) {
+                uint8_t pair = (uint8_t)(((io1_in ? 1 : 0) << 1) | (io0_in ? 1 : 0));
+                bit_cnt++;
+                if (bit_cnt <= 12) {
+                    addr = (addr << 2) | pair;
+                } else {
+                    mode_byte = (uint8_t)((mode_byte << 2) | pair);
+                    if (bit_cnt == 16) {
+                        crm_active = ((mode_byte & 0x30u) == 0x20u); // M5=1, M4=0 (0xA0)
+                        dual_addr = false;
+                        dual_out  = true;
+                        bit_cnt   = 0;
+                        tx_byte   = mem[addr & 0x3FFFFFu];
+                        io1_out   = (tx_byte >> 7) & 1;
+                        io0_out   = (tx_byte >> 6) & 1;
+                    }
+                }
+            } else if (!dual_out) {
                 shift_in = (uint8_t)((shift_in << 1) | (io0_in ? 1 : 0));
                 bit_cnt++;
                 if (bit_cnt == 8) {
                     cmd = shift_in;
                     if (cmd == 0x06) wren = true;
                     if (cmd == 0x04) wren = false;
+                    if (cmd == 0xBB) { dual_addr = true; bit_cnt = 0; addr = 0; mode_byte = 0; }
                 } else if (bit_cnt == 16) {
                     addr = ((uint32_t)shift_in << 16);
                 } else if (bit_cnt == 24) {
@@ -113,20 +141,18 @@ struct FlashModel {
                     io0_out = (tx_byte >> 6) & 1;
                 }
             } else {
-                // Dual-Output data phase: controller samples on falling edge, advance on rising/falling
                 bit_cnt++;
             }
         }
         if (fall) {
-            if (!dual_out) {
+            if (!dual_out && !dual_addr) {
                 if (bit_cnt >= 8) {
                     uint32_t b_idx = bit_cnt / 8;
                     uint32_t b_pos = bit_cnt % 8;
                     if (b_pos == 0) tx_byte = get_resp_byte(b_idx);
                     io1_out = (tx_byte >> (7 - b_pos)) & 1;
                 }
-            } else {
-                // 4 clocks per byte (2 bits/clk: IO1=MSB, IO0=LSB)
+            } else if (dual_out) {
                 uint32_t nib_pair = bit_cnt % 4;
                 uint32_t byte_off = bit_cnt / 4;
                 tx_byte = mem[(addr + byte_off) & 0x3FFFFFu];
@@ -424,6 +450,7 @@ struct UartTerm {
     int rx_state = 0, rx_cnt = 0, rx_bit = 0;
     uint8_t rx_sh = 0;
     std::string log;
+    std::vector<uint8_t> raw_rx;
 
     std::queue<uint8_t> tx_q;
     int tx_state = 0, tx_cnt = 0, tx_bit = 0;
@@ -445,6 +472,7 @@ struct UartTerm {
             } else {
                 rx_state = 0;
                 char ch = (char)rx_sh;
+                raw_rx.push_back(rx_sh);
                 log.push_back(ch);
                 std::putchar(ch);
                 std::fflush(stdout);
@@ -544,10 +572,14 @@ struct IpsGrabber {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
-    std::string flash_path, sd_path, hdmi_ppm, ips_ppm, expect_str;
+    std::string flash_path, sd_path, hdmi_ppm, ips_ppm, expect_str, trace_out_path, dump_ram_path, auto_dl_stub;
     uint64_t max_cycles = 5000000;
+    uint64_t trace_skip_inst = 0, trace_max_inst = 2000000;
     bool boot_dl = false;
     bool ext_ram = true;
+    bool cpi_stack = false;
+    bool trace_wait_satp = false;
+    bool stop_after_trace = false;
     int  sys_hz  = 36000000;
 
     for (int i = 1; i < argc; i++) {
@@ -559,8 +591,16 @@ int main(int argc, char** argv) {
         else if (a == "--expect" && i + 1 < argc) expect_str = argv[++i];
         else if (a == "--max-cycles" && i + 1 < argc) max_cycles = std::stoull(argv[++i]);
         else if (a == "--sys-hz" && i + 1 < argc) sys_hz = std::stoi(argv[++i]);
+        else if (a == "--trace-out" && i + 1 < argc) trace_out_path = argv[++i];
+        else if (a == "--trace-skip-inst" && i + 1 < argc) trace_skip_inst = std::stoull(argv[++i]);
+        else if (a == "--trace-max-inst" && i + 1 < argc) trace_max_inst = std::stoull(argv[++i]);
+        else if (a == "--trace-wait-satp") trace_wait_satp = true;
+        else if (a == "--stop-after-trace") stop_after_trace = true;
+        else if (a == "--cpi-stack") cpi_stack = true;
         else if (a == "--boot-dl") boot_dl = true;
         else if (a == "--no-ext-ram") ext_ram = false;
+        else if (a == "--dump-ram" && i + 1 < argc) dump_ram_path = argv[++i];
+        else if (a == "--test-auto-dl" && i + 1 < argc) auto_dl_stub = argv[++i];
     }
 
     auto* dut = new Vzeprv_soc;
@@ -588,35 +628,83 @@ int main(int argc, char** argv) {
     dut->uart0_rx_i = 1;
     dut->flash_io0_i = 1; dut->flash_io1_i = 1;
     dut->sd_miso_i = 1;
-    dut->gpio_in_i = 0; dut->cap_in_i = 0;
+    dut->gpio_in_i = 0;
+    dut->clk_mem = 0; dut->clk_mem_p = 0;
     dut->psram_init_calib_i = 1;
     dut->psram_cmd_rdy_i    = 1;
     dut->psram_rd_data_i = 0; dut->psram_rd_data_valid_i = 0;
-    dut->qpsram_io_i = 0xFF;
     dut->jtag_tck_i = 0; dut->jtag_tdi_i = 0; dut->jtag_shift_i = 0;
     dut->jtag_capture_i = 0; dut->jtag_update_i = 0;
     dut->jtag_sel_er1_i = 0; dut->jtag_sel_er2_i = 0;
 
     for (int i = 0; i < 16; i++) {
-        dut->sys_clk = 0; dut->pix_clk = 0; dut->eval();
-        dut->sys_clk = 1; dut->pix_clk = 1; dut->eval();
+        dut->sys_clk = 0; dut->clk_mem = 0; dut->clk_mem_p = 0; dut->pix_clk = 0; dut->eval();
+        dut->sys_clk = 1; dut->clk_mem = 1; dut->clk_mem_p = 1; dut->pix_clk = 1; dut->eval();
     }
     dut->sys_rst_n = 1; dut->pix_rst_n = 1;
 
     uint64_t instret = 0, last_instret = 0, stall_cyc = 0;
     bool matched = false, reported_stall = false;
+    std::ofstream trace_ofs;
+    if (!trace_out_path.empty()) trace_ofs.open(trace_out_path, std::ios::binary);
+    uint64_t trace_seen = 0, trace_cnt = 0;
+    bool     trace_satp_triggered = !trace_wait_satp;
+    uint64_t win_start_cyc = 0, win_start_ret = 0;
+    uint64_t win_cyc[14] = {};
+    uint64_t axi_hdmi_blk = 0, axi_ips_blk = 0, axi_total_wait = 0;
 
+    struct __attribute__((packed)) TraceRec {
+        uint32_t pc;
+        uint32_t pa_pc;
+        uint32_t mem_va;
+        uint32_t mem_pa;
+        uint16_t flags;
+        uint8_t  rd;
+        uint8_t  rs1;
+        uint8_t  rs2;
+        uint8_t  shamt;
+        uint8_t  priv;
+        uint8_t  satp_en;
+    };
+
+    auto sv32_xlate = [&](uint32_t va, uint32_t satp, uint8_t priv) -> uint32_t {
+        if (((satp >> 31) == 0) || (priv == 3)) return va;
+        auto rd32 = [&](uint32_t pa) -> uint32_t {
+            if (pa >= 0x80000000u && pa < 0x80800000u) {
+                uint32_t v = 0;
+                std::memcpy(&v, int_psram.data() + (pa - 0x80000000u), 4);
+                return v;
+            }
+            return 0;
+        };
+        uint32_t root = (satp & 0x003FFFFFu) << 12;
+        uint32_t pte1 = rd32(root + (((va >> 22) & 0x3FFu) << 2));
+        if ((pte1 & 1u) == 0) return va;
+        if ((pte1 & 0x0Eu) != 0) {
+            return (((pte1 >> 10) & 0x3FF000u) << 12) | (va & 0x003FFFFFu); // 4MB megapage
+        }
+        uint32_t pt0 = ((pte1 >> 10) & 0x003FFFFFu) << 12;
+        uint32_t pte0 = rd32(pt0 + (((va >> 12) & 0x3FFu) << 2));
+        if ((pte0 & 1u) == 0) return va;
+        return (((pte0 >> 10) & 0x003FFFFFu) << 12) | (va & 0xFFFu);
+    };
+
+    int adl_phase = 0;
     for (uint64_t c = 0; c < max_cycles; c++) {
-        // Drive 25.2 MHz pix_clk ~ every 2 sys_clk ticks
+        // Drive 25.2 MHz pix_clk ~ every 2 sys_clk ticks; clk_mem runs at 2x sys_clk (4 half-edges/sys_clk)!
         bool pix_edge = ((c & 1) == 0);
 
-        dut->sys_clk = 0;
+        auto tick_flash_pins = [&]() {
+            dut->flash_io0_i = dut->flash_io0_oe ? dut->flash_io0_o : flash.io0_out;
+            dut->flash_io1_i = dut->flash_io1_oe ? dut->flash_io1_o : flash.io1_out;
+        };
+
+        // Sub-step 0: sys_clk=0, clk_mem=1 (first clk_mem rising edge inside sys_clk low half)
+        dut->sys_clk = 0; dut->clk_mem = 1; dut->clk_mem_p = 0;
         if (pix_edge) dut->pix_clk = 0;
         dut->uart0_rx_i  = uart.tx_pin ? 1 : 0;
-        dut->flash_io0_i = dut->flash_io0_oe ? dut->flash_io0_o : flash.io0_out;
-        dut->flash_io1_i = flash.io1_out;
+        tick_flash_pins();
         dut->sd_miso_i   = sd.miso ? 1 : 0;
-        dut->qpsram_io_i = (uint8_t)((dut->qpsram_io_o & dut->qpsram_io_oe) | (qpsram.io_out & ~dut->qpsram_io_oe));
 
         // Drive Internal PSRAM_HS read return
         if (ps_rd_wait > 0) {
@@ -634,6 +722,13 @@ int main(int argc, char** argv) {
             dut->psram_rd_data_valid_i = 0;
         }
         dut->eval();
+        flash.tick(dut->flash_cs_n_o, dut->flash_sclk_o, dut->flash_io0_o, dut->flash_io0_oe, dut->flash_io1_o, dut->flash_io1_oe);
+
+        // Sub-step 1: clk_mem=0 (negedge -> ODDR SCLK rises, Flash latches TX!)
+        dut->clk_mem = 0; dut->clk_mem_p = 1;
+        tick_flash_pins();
+        dut->eval();
+        flash.tick(dut->flash_cs_n_o, dut->flash_sclk_o, dut->flash_io0_o, dut->flash_io0_oe, dut->flash_io1_o, dut->flash_io1_oe);
 
         // Sample PSRAM_HS write/cmd on rising sys_clk
         bool p_cmd_en = dut->psram_cmd_en_o;
@@ -642,11 +737,94 @@ int main(int argc, char** argv) {
         uint64_t p_wdata  = dut->psram_wr_data_o;
         uint8_t  p_mask   = dut->psram_data_mask_o;
 
-        dut->sys_clk = 1;
+        // Sub-step 2: sys_clk=1, clk_mem=1 (second clk_mem rising edge -> ODDR SCLK falls, Flash launches RX!)
+        dut->sys_clk = 1; dut->clk_mem = 1; dut->clk_mem_p = 0;
         if (pix_edge) dut->pix_clk = 1;
+        tick_flash_pins();
         dut->eval();
+        flash.tick(dut->flash_cs_n_o, dut->flash_sclk_o, dut->flash_io0_o, dut->flash_io0_oe, dut->flash_io1_o, dut->flash_io1_oe);
+
+        // Sub-step 3: clk_mem=0 (negedge -> ODDR SCLK rises)
+        dut->clk_mem = 0; dut->clk_mem_p = 1;
+        tick_flash_pins();
+        dut->eval();
+        flash.tick(dut->flash_cs_n_o, dut->flash_sclk_o, dut->flash_io0_o, dut->flash_io0_oe, dut->flash_io1_o, dut->flash_io1_oe);
 
         instret += dut->perf_retire_o;
+        {
+            auto* r = dut->rootp;
+            if (r->zeprv_soc__DOT__c_bus_req && !r->zeprv_soc__DOT__c_bus_gnt) {
+                axi_total_wait++;
+                int cm = r->zeprv_soc__DOT__u_axi_xbar__DOT__cur_m;
+                if (cm == 0) axi_hdmi_blk++;
+                else if (cm == 1) axi_ips_blk++;
+            }
+            if (r->zeprv_soc__DOT__u_core__DOT__sim_tr_valid) {
+                uint32_t satp_v = r->zeprv_soc__DOT__u_core__DOT__sim_tr_satp;
+                uint8_t  priv_v = (uint8_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_priv;
+                if (!trace_satp_triggered && ((satp_v >> 31) != 0) && (priv_v != 3)) {
+                    trace_satp_triggered = true;
+                    win_start_cyc = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_total;
+                    win_start_ret = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_retire;
+                    win_cyc[0]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_xip;
+                    win_cyc[1]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_ram;
+                    win_cyc[2]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_wt_write;
+                    win_cyc[3]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_rd_miss;
+                    win_cyc[4]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_hit_oh;
+                    win_cyc[5]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_tlb_ptw;
+                    win_cyc[6]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fence_i;
+                    win_cyc[7]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_muldiv;
+                    win_cyc[8]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_shift;
+                    win_cyc[9]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_csr;
+                    win_cyc[10] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_load_use;
+                    win_cyc[11] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_br_trap_flush;
+                    win_cyc[12] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fe_other;
+                    std::fprintf(stderr, "\n[tb_soc] Sv32 MMU enabled @ cyc=%llu inst=%llu pc=0x%08x satp=0x%08x\n",
+                        (unsigned long long)c, (unsigned long long)instret,
+                        r->zeprv_soc__DOT__u_core__DOT__sim_tr_pc, satp_v);
+                }
+                if (trace_satp_triggered) {
+                    if (trace_seen == trace_skip_inst && trace_skip_inst > 0) {
+                        win_start_cyc = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_total;
+                        win_start_ret = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_retire;
+                        win_cyc[0]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_xip;
+                        win_cyc[1]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_ram;
+                        win_cyc[2]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_wt_write;
+                        win_cyc[3]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_rd_miss;
+                        win_cyc[4]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_hit_oh;
+                        win_cyc[5]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_tlb_ptw;
+                        win_cyc[6]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fence_i;
+                        win_cyc[7]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_muldiv;
+                        win_cyc[8]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_shift;
+                        win_cyc[9]  = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_csr;
+                        win_cyc[10] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_load_use;
+                        win_cyc[11] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_br_trap_flush;
+                        win_cyc[12] = r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fe_other;
+                    }
+                    if (trace_ofs.is_open() && trace_seen >= trace_skip_inst && trace_cnt < trace_max_inst) {
+                        TraceRec tr;
+                        tr.pc      = r->zeprv_soc__DOT__u_core__DOT__sim_tr_pc;
+                        tr.pa_pc   = sv32_xlate(tr.pc, satp_v, priv_v);
+                        uint16_t fl = (uint16_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_flags;
+                        bool is_mem = (fl & 0x000Eu) != 0;
+                        tr.mem_va  = is_mem ? r->zeprv_soc__DOT__u_core__DOT__sim_tr_mem_va
+                                            : r->zeprv_soc__DOT__u_core__DOT__sim_tr_br_tgt;
+                        tr.mem_pa  = is_mem ? sv32_xlate(tr.mem_va, satp_v, priv_v) : tr.mem_va;
+                        tr.flags   = fl;
+                        tr.rd      = (uint8_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_rd;
+                        tr.rs1     = (uint8_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_rs1;
+                        tr.rs2     = (uint8_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_rs2;
+                        tr.shamt   = (uint8_t)r->zeprv_soc__DOT__u_core__DOT__sim_tr_shamt;
+                        tr.priv    = priv_v;
+                        tr.satp_en = (satp_v >> 31) & 1u;
+                        trace_ofs.write(reinterpret_cast<const char*>(&tr), sizeof(tr));
+                        trace_cnt++;
+                    }
+                    trace_seen++;
+                }
+            }
+        }
+        if (stop_after_trace && trace_cnt >= trace_max_inst) break;
         if (c > 0 && (c % 200000000ULL) == 0) {
             auto* r = dut->rootp;
             std::fprintf(stderr,
@@ -664,7 +842,7 @@ int main(int argc, char** argv) {
                 "\n[tb_soc STALL @ cyc=%llu instret=%llu] pc=0x%08x ex0_pc=0x%08x priv=%d satp=0x%08x\n"
                 "  ra=0x%08x sp=0x%08x a0=0x%08x a1=0x%08x s0=0x%08x\n"
                 "  mcause=%d:%u mepc=0x%08x mtval=0x%08x mtvec=0x%08x sepc=0x%08x stval=0x%08x stvec=0x%08x\n"
-                "  bus(req=%d we=%d len=%d) xbar(st=%d m=%d s=%d) psram_int(st=%d) dma(st=%d) qpsram(st=%d)\n",
+                "  bus(req=%d we=%d len=%d) xbar(st=%d m=%d s=%d) psram_int(st=%d) dma(st=%d)\n",
                 (unsigned long long)c, (unsigned long long)instret,
                 r->zeprv_soc__DOT__u_core__DOT__fetch_pc,
                 r->zeprv_soc__DOT__u_core__DOT__ex0_pc,
@@ -689,8 +867,7 @@ int main(int argc, char** argv) {
                 r->zeprv_soc__DOT__u_axi_xbar__DOT__cur_m,
                 r->zeprv_soc__DOT__u_axi_xbar__DOT__cur_s,
                 r->zeprv_soc__DOT__u_psram_int__DOT__st,
-                r->zeprv_soc__DOT__u_dma__DOT__st,
-                r->zeprv_soc__DOT__g_ext_psram__DOT__u_psram_ext__DOT__st);
+                r->zeprv_soc__DOT__u_dma__DOT__st);
         }
 
         if (p_cmd_en) {
@@ -712,15 +889,149 @@ int main(int argc, char** argv) {
             ps_wr_beat--;
         }
 
-        // Tick external peripheral models
-        flash.tick(dut->flash_cs_n_o, dut->flash_sclk_o, dut->flash_io0_o, dut->flash_io0_oe);
-        qpsram.tick(dut->qpsram_ce0_n_o, dut->qpsram_ce1_n_o, dut->qpsram_clk_o, dut->qpsram_io_o, dut->qpsram_io_oe);
+        // Tick external peripheral models (flash already ticked at 2x clk_mem!)
         sd.tick(dut->sd_cs_n_o, dut->sd_sclk_o, dut->sd_mosi_o);
         uart.tick(dut->uart0_tx_o);
         ips.tick(dut->lcd_cs_n_o, dut->lcd_clk_o, dut->lcd_mosi_o, dut->lcd_dc_o);
         if (pix_edge) hdmi.tick(dut->vid_vsync_o, dut->vid_de_o, dut->vid_r_o, dut->vid_g_o, dut->vid_b_o);
 
-        if (!expect_str.empty() && uart.log.find(expect_str) != std::string::npos) {
+        // Automated end-to-end test: XIP -> AUTO_DL -> PING -> SET_BAUD(2.25M) -> RAM_WRITE(sd_writer) -> JUMP -> SD_INIT/WRITE/ZERO/CRC -> AUTO_RST -> XIP!
+        static int adl_baud_wait = 0;
+        static size_t adl_rx_off = 0;
+        static uint8_t adl_seq = 0;
+        static std::vector<uint8_t> adl_stub_bytes;
+        static std::vector<uint8_t> adl_sd_pat;
+        static uint32_t adl_exp_crc = 0;
+        auto crc32_buf = [](const uint8_t* p, size_t n) -> uint32_t {
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t k = 0; k < n; k++) {
+                crc ^= p[k];
+                for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1u));
+            }
+            return ~crc;
+        };
+        auto send_pkt = [&](uint8_t cmd, uint32_t addr, const uint8_t* pay, size_t pay_len, uint16_t len_field) {
+            uint8_t seq = adl_seq++;
+            uint8_t hdr[8] = {
+                seq, cmd,
+                (uint8_t)(addr), (uint8_t)(addr >> 8), (uint8_t)(addr >> 16), (uint8_t)(addr >> 24),
+                (uint8_t)(len_field), (uint8_t)(len_field >> 8)
+            };
+            std::vector<uint8_t> body(hdr, hdr + 8);
+            if (pay && pay_len) body.insert(body.end(), pay, pay + pay_len);
+            uint32_t cr = crc32_buf(body.data(), body.size());
+            uart.tx_q.push(0x5A); uart.tx_q.push(0x45);
+            for (uint8_t x : body) uart.tx_q.push(x);
+            for (int k = 0; k < 4; k++) uart.tx_q.push((uint8_t)(cr >> (8 * k)));
+        };
+        auto check_ok_resp = [&](size_t exp_dlen, std::vector<uint8_t>& out_data) -> bool {
+            while (adl_rx_off + 2 <= uart.raw_rx.size()) {
+                if (uart.raw_rx[adl_rx_off] == 'O' && uart.raw_rx[adl_rx_off + 1] == 'K') break;
+                if (uart.raw_rx[adl_rx_off] == 'E' && uart.raw_rx[adl_rx_off + 1] == 'R') {
+                    std::cerr << "\n[AUTO_DL] FAIL: device replied ER in phase " << adl_phase << "\n";
+                    return false;
+                }
+                adl_rx_off++;
+            }
+            size_t need = 6 + exp_dlen + 4;
+            if (adl_rx_off + need > uart.raw_rx.size()) return false;
+            const uint8_t* r = uart.raw_rx.data() + adl_rx_off;
+            uint16_t rlen = (uint16_t)(r[4] | (r[5] << 8));
+            if (r[3] != 0 || rlen != exp_dlen) {
+                std::cerr << "\n[AUTO_DL] FAIL: bad resp status=" << (int)r[3] << " len=" << rlen << "\n";
+                return false;
+            }
+            uint32_t got_crc = r[6 + exp_dlen] | (r[7 + exp_dlen] << 8) | (r[8 + exp_dlen] << 16) | (r[9 + exp_dlen] << 24);
+            if (crc32_buf(r, 6 + exp_dlen) != got_crc) {
+                std::cerr << "\n[AUTO_DL] FAIL: resp CRC mismatch in phase " << adl_phase << "\n";
+                return false;
+            }
+            out_data.assign(r + 6, r + 6 + exp_dlen);
+            adl_rx_off += need;
+            return true;
+        };
+        if (!auto_dl_stub.empty()) {
+            std::vector<uint8_t> rdata;
+            if (adl_phase == 0 && uart.log.find("ALL SOC TESTS PASS!") != std::string::npos) {
+                std::ifstream sf(auto_dl_stub, std::ios::binary | std::ios::ate);
+                if (!sf) { std::cerr << "[AUTO_DL] Cannot open stub " << auto_dl_stub << "\n"; return 1; }
+                adl_stub_bytes.resize((size_t)sf.tellg());
+                sf.seekg(0); sf.read(reinterpret_cast<char*>(adl_stub_bytes.data()), adl_stub_bytes.size());
+                std::cout << "\n[AUTO_DL 1/8] Injecting hardware AUTO_DL magic (5A A5 44 4C 33 CC) while in XIP CRM!\n";
+                for (uint8_t b : {0x5Au, 0xA5u, 0x44u, 0x4Cu, 0x33u, 0xCCu}) uart.tx_q.push(b);
+                uart.log.clear();
+                adl_phase = 1;
+            } else if (adl_phase == 1 && uart.log.find("ZEP-DL") != std::string::npos) {
+                std::cout << "\n[AUTO_DL 2/8] Hardware reset -> ZEP-DL entered! Sending PING...\n";
+                adl_rx_off = uart.raw_rx.size();
+                send_pkt(0x01, 0, nullptr, 0, 0);
+                adl_phase = 2;
+            } else if (adl_phase == 2 && check_ok_resp(12, rdata)) {
+                uint32_t bstat = rdata[0] | (rdata[1]<<8) | (rdata[2]<<16) | (rdata[3]<<24);
+                uint32_t jedec = rdata[4] | (rdata[5]<<8) | (rdata[6]<<16) | (rdata[7]<<24);
+                uint32_t ramb  = rdata[8] | (rdata[9]<<8) | (rdata[10]<<16) | (rdata[11]<<24);
+                std::printf("\n[AUTO_DL 3/8] PING OK! SYS_BOOT=0x%08x JEDEC=0x%06x RAM=%uMB -> Switching to 2.25Mbps (div=1)!\n", bstat, jedec, ramb);
+                if (jedec != 0x856016u) {
+                    std::fprintf(stderr, "[AUTO_DL] FAIL: Flash JEDEC 0x%06x != 0x856016 (0xBB CRM exit failed!)\n", jedec);
+                    return 1;
+                }
+                send_pkt(0x02, 1, nullptr, 0, 0);
+                adl_phase = 3;
+            } else if (adl_phase == 3 && check_ok_resp(0, rdata)) {
+                adl_baud_wait = 2000; // Wait >6 bit-times @ 115200 so BootROM finishes TEMT + DLL=1
+                adl_phase = 30;
+            } else if (adl_phase == 30) {
+                if (--adl_baud_wait == 0) {
+                    uart.clks_per_bit = 16; // div=1 @ 36 MHz = 2.25 Mbps!
+                    std::cout << "[AUTO_DL 4/8] Uploading sd_writer.bin (" << adl_stub_bytes.size() << " B) -> 0x80000000 @ 2.25Mbps...\n";
+                    send_pkt(0x03, 0x80000000u, adl_stub_bytes.data(), adl_stub_bytes.size(), (uint16_t)adl_stub_bytes.size());
+                    adl_phase = 4;
+                }
+            } else if (adl_phase == 4 && check_ok_resp(0, rdata)) {
+                uint32_t dtb = 0x80780000u;
+                uint8_t dpay[4] = {(uint8_t)dtb, (uint8_t)(dtb>>8), (uint8_t)(dtb>>16), (uint8_t)(dtb>>24)};
+                uart.log.clear();
+                send_pkt(0x08, 0x80000000u, dpay, 4, 4);
+                adl_phase = 5;
+            } else if (adl_phase == 5 && uart.log.find("SDW") != std::string::npos) {
+                std::cout << "\n[AUTO_DL 5/8] sd_writer.bin booted! Initializing TF card (CMD 0x10)...\n";
+                adl_rx_off = uart.raw_rx.size();
+                adl_seq = 0;
+                send_pkt(0x10, 0, nullptr, 0, 0);
+                adl_phase = 6;
+            } else if (adl_phase == 6 && check_ok_resp(8, rdata)) {
+                uint32_t sdhc = rdata[0] | (rdata[1]<<8) | (rdata[2]<<16) | (rdata[3]<<24);
+                std::printf("[AUTO_DL 6/8] SD_INIT OK (sd_hc=%u)! Writing 4KB pattern @ LBA 8 + 4KB zero-fill @ LBA 16...\n", sdhc);
+                adl_sd_pat.resize(8192, 0);
+                for (size_t k = 0; k < 4096; k++) adl_sd_pat[k] = (uint8_t)((k * 37u + 0xA5u) & 0xFFu);
+                adl_exp_crc = crc32_buf(adl_sd_pat.data(), 8192);
+                send_pkt(0x11, 8, adl_sd_pat.data(), 4096, 4096);
+                adl_phase = 7;
+            } else if (adl_phase == 7 && check_ok_resp(0, rdata)) {
+                send_pkt(0x12, 16, nullptr, 0, 8);
+                adl_phase = 8;
+            } else if (adl_phase == 8 && check_ok_resp(0, rdata)) {
+                send_pkt(0x13, 8, nullptr, 0, 16);
+                adl_phase = 9;
+            } else if (adl_phase == 9 && check_ok_resp(4, rdata)) {
+                uint32_t got = rdata[0] | (rdata[1]<<8) | (rdata[2]<<16) | (rdata[3]<<24);
+                if (got != adl_exp_crc) {
+                    std::fprintf(stderr, "[AUTO_DL] FAIL: SD CRC32 got 0x%08x != exp 0x%08x\n", got, adl_exp_crc);
+                    return 1;
+                }
+                std::printf("[AUTO_DL 7/8] SD Readback CRC32 PASS (0x%08x)! Sending AUTO_RST @ 2.25Mbps...\n", got);
+                for (uint8_t b : {0x5Au, 0xA5u, 0x52u, 0x53u, 0x33u, 0xCCu}) uart.tx_q.push(b);
+                uart.log.clear();
+                adl_phase = 10;
+            } else if (adl_phase == 10 && uart.tx_q.empty() && uart.tx_state == 0) {
+                uart.clks_per_bit = std::max(1, sys_hz / 115200);
+                adl_phase = 11;
+            } else if (adl_phase == 11 && uart.log.find("ALL SOC TESTS PASS!") != std::string::npos) {
+                std::cout << "\n[AUTO_DL 8/8] AUTO_RST cold-boot -> ALL SOC TESTS PASS! FULL AUTO-DL + SD_WRITER TEST PASS!\n";
+                matched = true;
+                break;
+            }
+        } else if (!expect_str.empty() && uart.log.find(expect_str) != std::string::npos) {
             if (!matched) {
                 matched = true;
                 // Reset frame counters so we capture fresh post-boot frames!
@@ -740,12 +1051,66 @@ int main(int argc, char** argv) {
         ips.save_ppm(ips_ppm);
         std::cout << "[tb_soc] Saved IPS frame (" << ips.frames << " full) -> " << ips_ppm << "\n";
     }
+    if (!dump_ram_path.empty()) {
+        std::ofstream rofs(dump_ram_path, std::ios::binary);
+        rofs.write(reinterpret_cast<const char*>(int_psram.data()), int_psram.size());
+        std::cout << "[tb_soc] Dumped 8MB RAM -> " << dump_ram_path << "\n";
+    }
     std::cout << "\n[tb_soc] Done: instret=" << instret << " hdmi_frames=" << hdmi.frames
               << " ips_frames=" << ips.frames << "\n";
 
+    if (cpi_stack) {
+        auto* r = dut->rootp;
+        auto dump_stack = [&](const char* label, uint64_t tot_c, uint64_t ret_c, const uint64_t b[13]) {
+            double tot = tot_c ? (double)tot_c : 1.0;
+            double ins = ret_c ? (double)ret_c : 1.0;
+            const char* names[13] = {
+                "ic_miss_xip", "ic_miss_ram", "dc_wt_write", "dc_rd_miss",
+                "dc_hit_oh", "tlb_ptw", "fence_i", "muldiv", "shift",
+                "csr", "load_use", "br_trap_flush", "fe_other"
+            };
+            std::printf("\n[CPI_STACK %s] total=%llu retire=%llu IPC=%.4f CPI=%.3f trace=%llu\n",
+                label, (unsigned long long)tot_c, (unsigned long long)ret_c,
+                ins / tot, tot / ins, (unsigned long long)trace_cnt);
+            std::printf("  %-18s: %10llu cyc  (%5.2f%% | CPI +%6.3f)\n",
+                "retire", (unsigned long long)ret_c, 100.0 * ret_c / tot, 1.0);
+            for (int k = 0; k < 13; k++) {
+                std::printf("  %-18s: %10llu cyc  (%5.2f%% | CPI +%6.3f)\n",
+                    names[k], (unsigned long long)b[k], 100.0 * b[k] / tot, (double)b[k] / ins);
+            }
+        };
+        uint64_t cur_b[13] = {
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_xip,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_ic_miss_ram,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_wt_write,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_rd_miss,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_dc_hit_oh,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_tlb_ptw,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fence_i,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_muldiv,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_shift,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_csr,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_load_use,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_br_trap_flush,
+            r->zeprv_soc__DOT__u_core__DOT__sim_cyc_fe_other
+        };
+        dump_stack("FULL", r->zeprv_soc__DOT__u_core__DOT__sim_cyc_total,
+                   r->zeprv_soc__DOT__u_core__DOT__sim_cyc_retire, cur_b);
+        if (win_start_cyc > 0 && r->zeprv_soc__DOT__u_core__DOT__sim_cyc_total > win_start_cyc) {
+            uint64_t wb[13];
+            for (int k = 0; k < 13; k++) wb[k] = cur_b[k] - win_cyc[k];
+            dump_stack("TRACE_WIN",
+                       r->zeprv_soc__DOT__u_core__DOT__sim_cyc_total - win_start_cyc,
+                       r->zeprv_soc__DOT__u_core__DOT__sim_cyc_retire - win_start_ret, wb);
+        }
+        std::printf("[AXI_CONTENTION] cpu_bus_wait=%llu (hdmi_blk=%llu, ips_dma_blk=%llu)\n",
+            (unsigned long long)axi_total_wait, (unsigned long long)axi_hdmi_blk,
+            (unsigned long long)axi_ips_blk);
+    }
+
     delete dut;
-    if (!expect_str.empty() && !matched) {
-        std::cerr << "[tb_soc] FAIL: expected string '" << expect_str << "' not seen on UART0!\n";
+    if ((!expect_str.empty() || !auto_dl_stub.empty()) && !matched) {
+        std::cerr << "[tb_soc] FAIL: expected test condition not reached (adl_phase=" << adl_phase << ")!\n";
         return 1;
     }
     return 0;

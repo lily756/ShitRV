@@ -34,6 +34,9 @@ module st7789_ctrl (
     input  logic        fb_rvalid_i,
     input  logic [31:0] fb_rdata_i,
 
+    // 0-BSRAM Hardware Dirty-Write Snoop (0x807D_0000..0x807F_FFFF -> 0% idle PSRAM bandwidth!)
+    input  logic        fb_dirty_wr_i,
+
     // Physical 1.14" ST7789 IPS Pins (76 CLK, 77 MOSI, 48 CS#, 49 DC, 47 RST#)
     output logic        lcd_clk_o,
     output logic        lcd_mosi_o,
@@ -41,10 +44,10 @@ module st7789_ctrl (
     output logic        lcd_dc_o,
     output logic        lcd_rst_n_o
 );
-    // 240 x 135 = 32,400 pixels = 16,200 32-bit words (2 pixels per 32-bit word!)
-    localparam logic [14:0] TOTAL_WORDS = 15'd16200;
+    // 240 x 135 = 32,400 pixels = 16,200 32-bit words = 2,025 8-word bursts!
+    localparam logic [10:0] TOTAL_BURSTS = 11'd2024; // 0..2024 inclusive = 2,025 bursts
 
-    logic        auto_scan_r, irq_en_r, cmd_cs_n_r, cmd_dc_r, lcd_rst_n_r;
+    logic        auto_scan_r, irq_en_r, cmd_cs_n_r, cmd_dc_r, lcd_rst_n_r, cont_scan_r, dirty_r;
     logic [2:0]  clk_div_r;
     logic [22:5] fb_base_hi; // 32B-aligned address inside 8 MB internal PSRAM (0x8000_0000..0x807F_FFFF)
     logic        frame_irq_r;
@@ -60,8 +63,7 @@ module st7789_ctrl (
 
     typedef enum logic [2:0] {
         ST_IDLE,
-        ST_CMD_SHIFT,
-        ST_SCAN_RAMWR,
+        ST_BYTE_SHIFT, // Unified 8-bit shift for manual CMD_TX and AUTO_SCAN 0x2C RAMWR!
         ST_SCAN_AR,
         ST_SCAN_FILL,
         ST_SCAN_PRE,   // 1-cycle BSRAM sync read latency for word 0
@@ -74,7 +76,7 @@ module st7789_ctrl (
     logic [31:0] shreg;
     logic [4:0]  bit_cnt;
     logic [2:0]  buf_idx;
-    logic [14:0] words_rem;
+    logic [10:0] bursts_rem;
     logic [22:5] cur_fb_hi;
     logic        cmd_pend;
     logic [7:0]  cmd_byte;
@@ -106,7 +108,9 @@ module st7789_ctrl (
             cmd_cs_n_r  <= 1'b1;
             cmd_dc_r    <= 1'b1;
             lcd_rst_n_r <= 1'b1;
-            clk_div_r   <= 3'd0; // 48 MHz / 2 = 24.0 MHz real-board proven SPI!
+            cont_scan_r <= 1'b0; // Default: 0-BSRAM ips_dirty on-demand refresh (0% idle PSRAM!)
+            dirty_r     <= 1'b1;
+            clk_div_r   <= 3'd1; // 49.5 MHz / 4 = 12.375 MHz safe default (0 -> 24.75 MHz!)
             fb_base_hi  <= 18'h3E800; // 0x807D_0000 >> 5
             frame_irq_r <= 1'b0;
             st          <= ST_IDLE;
@@ -117,11 +121,13 @@ module st7789_ctrl (
             shreg       <= 32'd0;
             bit_cnt     <= 5'd0;
             buf_idx     <= 3'd0;
-            words_rem   <= 15'd0;
+            bursts_rem  <= 11'd0;
             cur_fb_hi   <= 18'h3E800;
             cmd_pend    <= 1'b0;
             cmd_byte    <= 8'd0;
         end else begin
+            if (fb_dirty_wr_i) dirty_r <= 1'b1;
+
             if (apb_wr) begin
                 case (paddr[3:2])
                     2'd0: begin
@@ -131,8 +137,10 @@ module st7789_ctrl (
                         cmd_dc_r    <= pwdata[3];
                         lcd_rst_n_r <= pwdata[4];
                         clk_div_r   <= pwdata[7:5];
+                        cont_scan_r <= pwdata[8];
+                        if (pwdata[0]) dirty_r <= 1'b1;
                     end
-                    2'd1: fb_base_hi <= pwdata[22:5];
+                    2'd1: begin fb_base_hi <= pwdata[22:5]; dirty_r <= 1'b1; end
                     2'd2: begin
                         if (!auto_scan_r && st == ST_IDLE) begin
                             cmd_pend <= 1'b1;
@@ -154,19 +162,20 @@ module st7789_ctrl (
                         cmd_pend <= 1'b0;
                         shreg    <= {cmd_byte, 24'd0};
                         bit_cnt  <= 5'd7;
-                        st       <= ST_CMD_SHIFT;
-                    end else if (auto_scan_r) begin
+                        st       <= ST_BYTE_SHIFT;
+                    end else if (auto_scan_r && (dirty_r || cont_scan_r)) begin
+                        dirty_r     <= 1'b0;
                         cs_n_r      <= 1'b0;
                         dc_r        <= 1'b0; // Command: 0x2C RAMWR
                         shreg       <= {8'h2C, 24'd0};
                         bit_cnt     <= 5'd7;
-                        words_rem   <= TOTAL_WORDS;
+                        bursts_rem  <= TOTAL_BURSTS;
                         cur_fb_hi   <= fb_base_hi;
-                        st          <= ST_SCAN_RAMWR;
+                        st          <= ST_BYTE_SHIFT;
                     end
                 end
 
-                ST_CMD_SHIFT: begin
+                ST_BYTE_SHIFT: begin
                     if (div_cnt >= clk_div_r) begin
                         div_cnt <= 3'd0;
                         if (!sclk_r) begin
@@ -174,28 +183,13 @@ module st7789_ctrl (
                         end else begin
                             sclk_r <= 1'b0;
                             if (bit_cnt == 5'd0) begin
-                                st <= ST_IDLE;
-                            end else begin
-                                bit_cnt <= bit_cnt - 5'd1;
-                                shreg   <= {shreg[30:0], 1'b0};
-                            end
-                        end
-                    end else begin
-                        div_cnt <= div_cnt + 3'd1;
-                    end
-                end
-
-                ST_SCAN_RAMWR: begin
-                    if (div_cnt >= clk_div_r) begin
-                        div_cnt <= 3'd0;
-                        if (!sclk_r) begin
-                            sclk_r <= 1'b1;
-                        end else begin
-                            sclk_r <= 1'b0;
-                            if (bit_cnt == 5'd0) begin
-                                dc_r    <= 1'b1; // Switch to Pixel Data mode!
-                                buf_idx <= 3'd0;
-                                st      <= ST_SCAN_AR;
+                                if (auto_scan_r) begin
+                                    dc_r    <= 1'b1; // Switch to Pixel Data mode!
+                                    buf_idx <= 3'd0;
+                                    st      <= ST_SCAN_AR;
+                                end else begin
+                                    st      <= ST_IDLE;
+                                end
                             end else begin
                                 bit_cnt <= bit_cnt - 5'd1;
                                 shreg   <= {shreg[30:0], 1'b0};
@@ -241,12 +235,12 @@ module st7789_ctrl (
                             sclk_r <= 1'b0;
                             if (bit_cnt == 5'd0) begin
                                 if (buf_idx == 3'd7) begin
-                                    if (words_rem <= 15'd8) begin
+                                    if (bursts_rem == 11'd0) begin
                                         cs_n_r      <= 1'b1;
                                         frame_irq_r <= 1'b1;
                                         st          <= ST_IDLE;
                                     end else begin
-                                        words_rem   <= words_rem - 15'd8;
+                                        bursts_rem  <= bursts_rem - 11'd1;
                                         cur_fb_hi   <= cur_fb_hi + 18'd1;
                                         st          <= ST_SCAN_AR;
                                     end

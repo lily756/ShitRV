@@ -1,9 +1,9 @@
-// ZEP-RV32 Standard AMBA AXI4 Sparse Crossbar (Registered Address ~290 LUT4!)
-// - Registers cur_addr_r in XB_IDLE -> ZERO combinational address muxes into all 5 slaves!
-// - M0 (HDMI) read-only (0x80xx_xxxx), M2 (CPU) awaddr==araddr, max burst 8w (len[2:0])!
+// ZEP-RV32 Standard AMBA AXI4 Sparse Crossbar (3x4 Registered Address ~220 LUT4!)
+// - Registers cur_addr_r in XB_IDLE -> ZERO combinational address muxes into all 4 slaves!
+// - M0 (HDMI) read-only (0x80xx_xxxx), M1 (ST7789+DMA), M2 (CPU), max burst 8w (len[2:0])!
 module axi4_xbar #(
     parameter int NM = 3,
-    parameter int NS = 5
+    parameter int NS = 4
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -70,18 +70,15 @@ module axi4_xbar #(
 );
     import soc_cfg_pkg::*;
 
-    function automatic logic [2:0] decode_slave(input logic [31:12] addr_hi);
+    function automatic logic [1:0] decode_slave(input logic [31:12] addr_hi);
         if (addr_hi == 20'h00000)
-            return 3'(AXI_S_BOOTROM);
+            return 2'(AXI_S_BOOTROM);
         else if (addr_hi[31:22] == 10'b0010_0000_00)
-            return 3'(AXI_S_FLASH_XIP);
+            return 2'(AXI_S_FLASH_XIP);
         else if (addr_hi[31:23] == 9'b1000_0000_0)
-            return 3'(AXI_S_PSRAM_INT);
-        else if ((addr_hi[31:25] == 7'b1000_000 && addr_hi[24:23] != 2'b00) ||
-                 (addr_hi[31:24] == 8'h82 && !addr_hi[23]))
-            return 3'(AXI_S_PSRAM_EXT);
+            return 2'(AXI_S_PSRAM_INT);
         else
-            return 3'(AXI_S_APB_BRIDGE);
+            return 2'(AXI_S_APB_BRIDGE);
     endfunction
 
     typedef enum logic [2:0] {
@@ -90,7 +87,7 @@ module axi4_xbar #(
 
     xb_st_t      st;
     logic [1:0]  cur_m;
-    logic [2:0]  cur_s;
+    logic [1:0]  cur_s;
     logic [2:0]  hi_streak;
     logic [31:0] cur_addr_r;
     logic [2:0]  cur_len_r;
@@ -110,32 +107,38 @@ module axi4_xbar #(
         req_is_wr = (arb_m != 2'd0) && m_awvalid[arb_m];
     end
 
-    wire [31:0] m1_addr  = req_is_wr ? m_awaddr[1] : m_araddr[1];
-    wire [31:0] arb_addr = (arb_m == 2'd0) ? m_araddr[0] : (arb_m[1] ? m_araddr[2] : m1_addr);
+    // Native GW1NR-9C MUX4 for word-aligned arb_addr[22:2] (42 LUT, 0 dangling bits!) & cur_srdata (64 LUT)!
+    wire [1:0] arb_asel = (arb_m == 2'd0) ? 2'd0 : (arb_m[1] ? 2'd3 : (req_is_wr ? 2'd2 : 2'd1));
+    logic [20:0] arb_addr_w;
+    gw_mux4 #(.W(21)) u_arb_addr_mux (
+        .sel(arb_asel),
+        .d0(m_araddr[0][22:2]), .d1(m_araddr[1][22:2]), .d2(m_awaddr[1][22:2]), .d3(m_araddr[2][22:2]),
+        .y(arb_addr_w)
+    );
+    wire [31:0] arb_addr = {arb_m[1] ? m_araddr[2][31:23] : 9'b1000_0000_0, arb_addr_w, 2'b00};
     wire [2:0]  arb_len  = (arb_m == 2'd0) ? m_arlen[0][2:0] :
                            (arb_m[1] ? (req_is_wr ? m_awlen[2][2:0] : m_arlen[2][2:0])
                                      : (req_is_wr ? m_awlen[1][2:0] : m_arlen[1][2:0]));
-    wire [2:0]  dec_s    = decode_slave(arb_addr[31:12]);
+    wire [1:0]  dec_s    = arb_m[1] ? decode_slave(m_araddr[2][31:12]) : 2'(AXI_S_PSRAM_INT);
 
     logic [31:0] cur_srdata;
-    always_comb begin
-        case (cur_s)
-            3'd0:    cur_srdata = s_rdata[0];
-            3'd1:    cur_srdata = s_rdata[1];
-            3'd2:    cur_srdata = s_rdata[2];
-            3'd3:    cur_srdata = s_rdata[3];
-            default: cur_srdata = s_rdata[4];
-        endcase
-    end
+    gw_mux4 #(.W(32)) u_srdata_mux (
+        .sel(cur_s),
+        .d0(s_rdata[0]), .d1(s_rdata[1]), .d2(s_rdata[2]), .d3(s_rdata[3]),
+        .y(cur_srdata)
+    );
 
     always_comb begin
         m_awready = '0; m_wready = '0; m_bvalid = '0;
         m_arready = '0; m_rvalid = '0;
+        // M0 (HDMI) & M1 (ST7789+DMA) ONLY read internal PSRAM -> wire directly, save 4-to-1 fanout!
+        m_rdata[0] = s_rdata[AXI_S_PSRAM_INT];
+        m_rdata[1] = s_rdata[AXI_S_PSRAM_INT];
+        m_rdata[2] = cur_srdata;
         for (int i = 0; i < NM; i++) begin
-            m_rdata[i] = cur_srdata;
-            m_rresp[i] = s_rresp[cur_s];
-            m_rlast[i] = s_rlast[cur_s];
-            m_bresp[i] = s_bresp[cur_s];
+            m_rresp[i] = (i == 2) ? s_rresp[cur_s] : 2'b00;
+            m_rlast[i] = (i == 2) ? s_rlast[cur_s] : s_rlast[AXI_S_PSRAM_INT];
+            m_bresp[i] = (i == 2) ? s_bresp[cur_s] : 2'b00;
         end
 
         // Direct FF outputs to ALL 5 slaves -> ZERO combinational address/len mux fanout!
@@ -161,7 +164,7 @@ module axi4_xbar #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            st <= XB_IDLE; cur_m <= 2'd0; cur_s <= 3'd0; hi_streak <= 3'd0;
+            st <= XB_IDLE; cur_m <= 2'd0; cur_s <= 2'd0; hi_streak <= 3'd0;
             cur_addr_r <= 32'd0; cur_len_r <= 3'd0;
         end else begin
             case (st)

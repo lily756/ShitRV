@@ -21,8 +21,9 @@ set_option -timing_driven 1
 set_option -place_option 2
 set_option -route_option 2
 set_option -opt_goal area
-set_option -global_freq 36
-set_option -print_all_synthesis_warning 0
+set_option -rw_check_on_ram 0
+set_option -global_freq 40
+set_option -print_all_synthesis_warning 1
 set_option -include_path "[file join $fpga_dir ips gowin_psram_hs]"
 file copy -force [file join $root_dir sw bootrom bootrom.hex] [file join $build_dir zeprv_soc_9k bootrom.hex]
 
@@ -30,9 +31,11 @@ file copy -force [file join $root_dir sw bootrom bootrom.hex] [file join $build_
 add_file -type verilog [file join $fpga_dir ips gowin_psram_hs PSRAM_TOP.v]
 add_file -type verilog [file join $fpga_dir ips gowin_psram_hs psram_code.v]
 
-# ZEP-RV32 CPU Core (RV32IMAC + Sv32 MMU + VIPT 8KB I$ / 4KB D$ + 128-entry BTB)
+# GW1NR-9C Native Primitive Wrappers (MUX4/MUX8/ALU54D)
+add_file -type verilog [file join $root_dir rtl prim gw1nr9_prim.sv]
+
+# ZEP-RV32 CPU Core (RV32IMAC + Sv32 MMU + VIPT 8KB I$ / 8KB D$ + 128-entry BTB)
 add_file -type verilog [file join $root_dir rtl core zeprv_pkg.sv]
-add_file -type verilog [file join $root_dir rtl core zeprv_rvc_dec.sv]
 add_file -type verilog [file join $root_dir rtl core zeprv_muldiv.sv]
 add_file -type verilog [file join $root_dir rtl core zeprv_rf.sv]
 add_file -type verilog [file join $root_dir rtl core zeprv_bpu.sv]
@@ -50,7 +53,6 @@ add_file -type verilog [file join $root_dir rtl soc axi4_to_apb3.sv]
 add_file -type verilog [file join $root_dir rtl soc apb3_intercon.sv]
 add_file -type verilog [file join $root_dir rtl soc bootrom_axi4.sv]
 add_file -type verilog [file join $root_dir rtl soc psram_axi4.sv]
-add_file -type verilog [file join $root_dir rtl soc qspi_psram_ext.sv]
 
 # Peripherals, Debug & Dual Displays
 add_file -type verilog [file join $root_dir rtl periph clint.sv]
@@ -59,7 +61,6 @@ add_file -type verilog [file join $root_dir rtl periph uart_16550.sv]
 add_file -type verilog [file join $root_dir rtl periph uart_boot_bridge.sv]
 add_file -type verilog [file join $root_dir rtl periph sys_ctrl.sv]
 add_file -type verilog [file join $root_dir rtl periph gpio.sv]
-add_file -type verilog [file join $root_dir rtl periph adv_timer.sv]
 add_file -type verilog [file join $root_dir rtl periph spi_master.sv]
 add_file -type verilog [file join $root_dir rtl periph spi_xip.sv]
 add_file -type verilog [file join $root_dir rtl periph dma_engine.sv]

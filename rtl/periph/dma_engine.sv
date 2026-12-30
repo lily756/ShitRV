@@ -45,7 +45,7 @@ module dma_engine (
     input  logic [1:0]  m_axi_rresp,
     input  logic        m_axi_rlast
 );
-    logic [31:0] ch_src, ch_dst;
+    logic [20:0] ch_src, ch_dst; // 8 MB RAM word addresses [22:2] -> saves 22 FF + 22 ALU!
     logic [15:0] ch_rem; // Max 256 KB per burst transfer (plenty for FB0/FB1/SD!)
     logic [3:0]  ch_ctrl;
     logic        ch_done, ch_err;
@@ -75,14 +75,14 @@ module dma_engine (
     end
 
     assign m_axi_arvalid = (st == ST_RD_AR);
-    assign m_axi_araddr  = ch_src;
+    assign m_axi_araddr  = {9'b1000_0000_0, ch_src, 2'b00};
     assign m_axi_arlen   = {5'd0, burst_axlen};
     assign m_axi_arsize  = 3'b010;
     assign m_axi_arburst = ch_ctrl[1] ? 2'b01 : 2'b00;
     assign m_axi_rready  = (st == ST_RD_R);
 
     assign m_axi_awvalid = (st == ST_WR_AW);
-    assign m_axi_awaddr  = ch_dst;
+    assign m_axi_awaddr  = {9'b1000_0000_0, ch_dst, 2'b00};
     assign m_axi_awlen   = {5'd0, burst_axlen};
     assign m_axi_awsize  = 3'b010;
     assign m_axi_awburst = ch_ctrl[2] ? 2'b01 : 2'b00;
@@ -96,14 +96,14 @@ module dma_engine (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ch_src <= 32'd0; ch_dst <= 32'd0; ch_rem <= 16'd0; ch_ctrl <= 4'd0;
+            ch_src <= 21'd0; ch_dst <= 21'd0; ch_rem <= 16'd0; ch_ctrl <= 4'd0;
             ch_done <= 1'b0; ch_err <= 1'b0;
             st <= ST_IDLE; burst_axlen <= 3'd0; beat_idx <= 3'd0;
         end else begin
             if (apb_wr) begin
                 case (paddr[4:2])
-                    3'd0: ch_src  <= pwdata;
-                    3'd1: ch_dst  <= pwdata;
+                    3'd0: ch_src  <= pwdata[22:2];
+                    3'd1: ch_dst  <= pwdata[22:2];
                     3'd2: ch_rem  <= pwdata[17:2];
                     3'd3: begin ch_ctrl <= pwdata[3:0]; if (pwdata[0]) begin ch_done <= 1'b0; ch_err <= 1'b0; end end
                     3'd4: begin if (pwdata[1]) ch_done <= 1'b0; if (pwdata[2]) ch_err <= 1'b0; end
@@ -135,8 +135,8 @@ module dma_engine (
                 end
                 ST_WR_B: if (m_axi_bvalid) begin
                     if (m_axi_bresp != 2'b00) ch_err <= 1'b1;
-                    if (ch_ctrl[1]) ch_src[25:2] <= ch_src[25:2] + {20'd0, cur_wcnt};
-                    if (ch_ctrl[2]) ch_dst[25:2] <= ch_dst[25:2] + {20'd0, cur_wcnt};
+                    if (ch_ctrl[1]) ch_src <= ch_src + {17'd0, cur_wcnt};
+                    if (ch_ctrl[2]) ch_dst <= ch_dst + {17'd0, cur_wcnt};
                     if (ch_rem <= {12'd0, cur_wcnt}) begin
                         ch_rem <= 16'd0; ch_ctrl[0] <= 1'b0; ch_done <= 1'b1;
                     end else begin

@@ -27,6 +27,9 @@ fpga/tangnano9k/ips/gowin_dvi_tx/temp/
 *.fs
 *.binx
 
+# Vendor PDF manuals (local reference only, do not commit)
+documents/
+
 # Verilator & simulation large/generated outputs
 sim/out/obj_*/
 sim/out/*.ppm
@@ -35,15 +38,24 @@ sim/out/*.ext2
 sim/out/*.img
 sim/out/*.elf
 sim/out/*.png
+sim/out/*.dtb
+sim/out/*.dts
+sim/out/bash
+sim/out/lscpu
+sim/out/neofetch
+sim/out/perf_sim
 *.vcd
 *.fst
 *.log
 
-# Compiled firmware intermediates (keep sw/bootrom/bootrom.hex for zero-setup builds)
+# Compiled firmware intermediates (keep sw/bootrom/bootrom.hex & sw/sd_writer/sd_writer.bin for zero-setup builds)
 sw/bootrom/*.elf
 sw/bootrom/*.bin
 sw/bootrom/*.o
 sw/bootrom/*.map
+sw/sd_writer/*.elf
+sw/sd_writer/*.o
+sw/sd_writer/*.map
 sw/bench/*.elf
 sw/bench/*.bin
 sw/tests/*.elf

@@ -45,10 +45,14 @@ module uart_16550 #(
     wire rx_empty = (rx_cnt == 5'd0);
     wire rx_full  = (rx_cnt == 5'd16);
 
-    // 16550 Registers (12-bit baud divider supports 550 bps..3 Mbps @ 36 MHz!)
+    // 16550 Registers (Linux 8250 autoconfig requires full R/W LCR, MCR[4:0], IER[3:0], SCR!)
     logic [11:0] div_r;
-    logic [7:0]  ier_r, lcr_r, mcr_r, scr_r;
+    logic [3:0]  ier_r;
+    logic [7:0]  lcr_r;
+    logic [4:0]  mcr_r;
+    logic [7:0]  scr_r;
     logic        rx_overrun_r;
+    logic        thre_ip_r; // Spec-compliant NS16550A THRE interrupt latch (clears on IIR read or THR write!)
 
     wire dlab = lcr_r[7];
     wire [2:0] reg_idx = paddr[4:2];
@@ -58,20 +62,20 @@ module uart_16550 #(
     assign pready  = 1'b1;
     assign pslverr = 1'b0;
 
-    // 16x Baud Tick Generator
+    // 16x Baud Tick Down-Counter (eliminates 12-bit subtractor + >= comparator!)
     logic [11:0] baud_cnt;
     logic        tick_16x;
     wire [11:0]  eff_div = (div_r == 12'd0) ? 12'd1 : div_r;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            baud_cnt <= 12'd0;
+            baud_cnt <= 12'd1;
             tick_16x <= 1'b0;
-        end else if (baud_cnt >= (eff_div - 12'd1)) begin
-            baud_cnt <= 12'd0;
+        end else if (baud_cnt <= 12'd1) begin
+            baud_cnt <= eff_div;
             tick_16x <= 1'b1;
         end else begin
-            baud_cnt <= baud_cnt + 12'd1;
+            baud_cnt <= baud_cnt - 12'd1;
             tick_16x <= 1'b0;
         end
     end
@@ -86,11 +90,12 @@ module uart_16550 #(
     wire tx_pop = !tx_busy && !tx_empty;
     wire [7:0] tx_head_byte = tx_fifo[tx_head];
 
-    // RX 2-FF Synchronizer + 16x Oversampling Receiver (8N1)
+    // RX 2-FF Synchronizer + MCR[4] Loopback + 16x Oversampling Receiver (8N1)
+    wire rx_in_eff = mcr_r[4] ? tx_o : rx_i;
     logic [2:0] rx_sync;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rx_sync <= 3'b111;
-        else        rx_sync <= {rx_sync[1:0], rx_i};
+        else        rx_sync <= {rx_sync[1:0], rx_in_eff};
     end
     wire rx_s = rx_sync[2];
 
@@ -125,12 +130,13 @@ module uart_16550 #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            div_r        <= 16'(DEFAULT_DIV);
-            ier_r        <= 8'd0;
-            lcr_r        <= 8'h03; // 8N1
-            mcr_r        <= 8'd0;
+            div_r        <= 12'(DEFAULT_DIV);
+            ier_r        <= 4'd0;
+            lcr_r        <= 8'h03;
+            mcr_r        <= 5'd0;
             scr_r        <= 8'd0;
             rx_overrun_r <= 1'b0;
+            thre_ip_r    <= 1'b0;
             tx_head      <= 4'd0;
             tx_tail      <= 4'd0;
             tx_cnt       <= 5'd0;
@@ -231,13 +237,29 @@ module uart_16550 #(
                 end
             end
 
+            // Spec-compliant NS16550A THRE interrupt pending latch:
+            // - Clears on THR write or reading IIR while THRE is highest pending IRQ (and !irq_rx)
+            // - Sets when TX FIFO transitions non-empty -> empty, or IER[1] is enabled while tx_empty
+            if (cpu_tx_push) begin
+                thre_ip_r <= 1'b0;
+            end else if (clr_tx_fifo) begin
+                thre_ip_r <= ier_r[1];
+            end else if (tx_pop && (tx_cnt == 5'd1)) begin
+                thre_ip_r <= 1'b1;
+            end else if (wr_en && !dlab && (reg_idx == 3'd1)) begin
+                if (!pwdata[1])                         thre_ip_r <= 1'b0;
+                else if (!ier_r[1] && tx_empty)         thre_ip_r <= 1'b1;
+            end else if (rd_en && (reg_idx == 3'd2) && !irq_rx && irq_thre) begin
+                thre_ip_r <= 1'b0;
+            end
+
             // APB Register Writes
             if (wr_en) begin
                 case (reg_idx)
                     3'd0: if (dlab) div_r[7:0]  <= pwdata[7:0];
-                    3'd1: if (dlab) div_r[11:8] <= pwdata[3:0]; else ier_r <= pwdata[7:0];
+                    3'd1: if (dlab) div_r[11:8] <= pwdata[3:0]; else ier_r <= pwdata[3:0];
                     3'd3: lcr_r <= pwdata[7:0];
-                    3'd4: mcr_r <= pwdata[7:0];
+                    3'd4: mcr_r <= pwdata[4:0];
                     3'd7: scr_r <= pwdata[7:0];
                     default: ;
                 endcase
@@ -247,7 +269,7 @@ module uart_16550 #(
 
     // Interrupt generation (RX Data Available > THRE)
     wire irq_rx   = ier_r[0] && !rx_empty;
-    wire irq_thre = ier_r[1] &&  tx_empty;
+    wire irq_thre = ier_r[1] &&  thre_ip_r && tx_empty;
     assign irq_o  = irq_rx || irq_thre;
 
     wire [7:0] iir_val = irq_rx   ? 8'hC4 :
@@ -258,12 +280,12 @@ module uart_16550 #(
         prdata = 32'd0;
         case (reg_idx)
             3'd0: prdata = {24'd0, dlab ? div_r[7:0]  : rx_fifo[rx_head]};
-            3'd1: prdata = {24'd0, dlab ? {4'd0, div_r[11:8]} : ier_r};
+            3'd1: prdata = {24'd0, dlab ? {4'd0, div_r[11:8]} : {4'd0, ier_r}};
             3'd2: prdata = {24'd0, iir_val};
             3'd3: prdata = {24'd0, lcr_r};
-            3'd4: prdata = {24'd0, mcr_r};
+            3'd4: prdata = {24'd0, 3'd0, mcr_r};
             3'd5: prdata = {24'd0, lsr_val};
-            3'd6: prdata = 32'h0000_00B0; // CTS/DSR/DCD high
+            3'd6: prdata = {24'd0, mcr_r[4] ? {mcr_r[3], mcr_r[2], mcr_r[0], mcr_r[1], 4'h0} : 8'hB0}; // CTS/DSR/DCD + Loopback
             3'd7: prdata = {24'd0, scr_r};
         endcase
     end

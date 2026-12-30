@@ -43,13 +43,11 @@ module apb3_intercon #(
                     4'h0: sid = 4'(APB_S_UART0);
                     4'h1: sid = 4'(APB_S_SYS_CTRL);
                     4'h2: sid = 4'(APB_S_GPIO);
-                    4'h3: sid = 4'(APB_S_ADV_TIMER);
                     4'h4: sid = 4'(APB_S_SPI0_XIP_CTRL);
                     4'h5: sid = 4'(APB_S_SPI1_SD);
                     4'h6: sid = 4'(APB_S_SPI2_LCD);
                     4'h8: sid = 4'(APB_S_DMA);
                     4'h9: sid = 4'(APB_S_DISP_CTRL);
-                    4'hA: sid = 4'(APB_S_PSRAM_EXT_CTRL);
                     default: sid = 4'd15;
                 endcase
             end else if (m_paddr[26]) begin
@@ -65,45 +63,24 @@ module apb3_intercon #(
         if (sid < 4'(N)) s_psel[sid] = 1'b1;
     end
 
-    logic [7:0] g0_b0, g1_b0, g2_b0;
-    logic [7:0] g0_b1, g1_b1;
+    // Native GW1NR-9C MUX8 (4 LUT + 2 MUX2_LUT5 + 1 MUX2_LUT6 per bit -> ~80 LUT vs 239 LUT!)
+    logic [7:0] rd_lo8, rd_hi8;
+    gw_mux8 #(.W(8)) u_mux_lo8 (
+        .sel(sid[2:0]),
+        .d0(s_prdata[0][7:0]), .d1(s_prdata[1][7:0]), .d2(s_prdata[2][7:0]), .d3(s_prdata[3][7:0]),
+        .d4(s_prdata[4][7:0]), .d5(s_prdata[5][7:0]), .d6(s_prdata[6][7:0]), .d7(s_prdata[7][7:0]),
+        .y(rd_lo8)
+    );
+    gw_mux8 #(.W(8)) u_mux_hi8 (
+        .sel(sid[2:0]),
+        .d0(s_prdata[0][15:8]), .d1(s_prdata[1][15:8]), .d2(8'd0),              .d3(s_prdata[3][15:8]),
+        .d4(s_prdata[4][15:8]), .d5(8'd0),              .d6(s_prdata[6][15:8]), .d7(8'd0),
+        .y(rd_hi8)
+    );
+
     always_comb begin
-        case (sid[1:0])
-            2'd0: begin g0_b0 = s_prdata[0][7:0];  g0_b1 = s_prdata[0][15:8];  end // CLINT
-            2'd1: begin g0_b0 = s_prdata[1][7:0];  g0_b1 = s_prdata[1][15:8];  end // PLIC
-            2'd2: begin g0_b0 = s_prdata[2][7:0];  g0_b1 = 8'd0;               end // UART0
-            2'd3: begin g0_b0 = s_prdata[3][7:0];  g0_b1 = s_prdata[3][15:8];  end // SYS_CTRL
-        endcase
-        case (sid[1:0])
-            2'd0: begin g1_b0 = s_prdata[4][7:0];  g1_b1 = s_prdata[4][15:8];  end // GPIO
-            2'd1: begin g1_b0 = s_prdata[5][7:0];  g1_b1 = s_prdata[5][15:8];  end // ADV_TIMER
-            2'd2: begin g1_b0 = s_prdata[6][7:0];  g1_b1 = 8'd0;               end // SPI0_XIP
-            2'd3: begin g1_b0 = s_prdata[7][7:0];  g1_b1 = s_prdata[7][15:8];  end // SPI1_SD
-        endcase
-        case (sid[1:0])
-            2'd0: g2_b0 = s_prdata[8][7:0];  // SPI2_LCD
-            2'd1: g2_b0 = s_prdata[9][7:0];  // DMA
-            2'd2: g2_b0 = s_prdata[10][7:0]; // DISP_CTRL
-            2'd3: g2_b0 = s_prdata[11][7:0]; // PSRAM_EXT
-        endcase
-
-        case (sid[3:2])
-            2'd0: m_prdata[7:0] = g0_b0;
-            2'd1: m_prdata[7:0] = g1_b0;
-            2'd2: m_prdata[7:0] = g2_b0;
-            default: m_prdata[7:0] = 8'd0;
-        endcase
-
-        case (sid[3:2])
-            2'd0: m_prdata[15:8] = g0_b1;
-            2'd1: m_prdata[15:8] = g1_b1;
-            2'd2: m_prdata[15:8] = (sid[1:0] == 2'd3) ? s_prdata[11][15:8] : 8'd0;
-            default: m_prdata[15:8] = 8'd0;
-        endcase
-
-        // ONLY CLINT (0) and PSRAM_EXT (11) have non-zero upper 16 bits!
-        if (sid == 4'd0)       m_prdata[31:16] = s_prdata[0][31:16];
-        else if (sid == 4'd11) m_prdata[31:16] = s_prdata[11][31:16];
-        else                   m_prdata[31:16] = 16'd0;
+        m_prdata[7:0]   = sid[3] ? (sid[0] ? s_prdata[9][7:0] : s_prdata[8][7:0]) : rd_lo8;
+        m_prdata[15:8]  = sid[3] ? 8'd0 : rd_hi8;
+        m_prdata[31:16] = (sid == 4'd0) ? s_prdata[0][31:16] : 16'd0;
     end
 endmodule

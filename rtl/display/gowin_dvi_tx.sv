@@ -2,7 +2,9 @@
 // Synthesizes to ~220 LUT4 on GW1NR-9C with zero encrypted IP dependencies.
 `ifndef SIMULATION
 
-module tmds_encoder (
+module tmds_encoder #(
+    parameter bit HAS_CTRL = 1'b1
+) (
     input  logic       clk,
     input  logic       rst_n,
     input  logic [7:0] din,
@@ -17,38 +19,26 @@ module tmds_encoder (
              + {3'd0, din[4]} + {3'd0, din[5]} + {3'd0, din[6]} + {3'd0, din[7]};
     end
 
-    logic use_xnor;
-    assign use_xnor = (n1_d > 4'd4) || (n1_d == 4'd4 && din[0] == 1'b0);
+    wire use_xnor = (n1_d > 4'd4) || (n1_d == 4'd4 && din[0] == 1'b0);
 
     logic [8:0] q_m;
     always_comb begin
         q_m[0] = din[0];
-        if (use_xnor) begin
-            q_m[1] = ~(q_m[0] ^ din[1]);
-            q_m[2] = ~(q_m[1] ^ din[2]);
-            q_m[3] = ~(q_m[2] ^ din[3]);
-            q_m[4] = ~(q_m[3] ^ din[4]);
-            q_m[5] = ~(q_m[4] ^ din[5]);
-            q_m[6] = ~(q_m[5] ^ din[6]);
-            q_m[7] = ~(q_m[6] ^ din[7]);
-            q_m[8] = 1'b0;
-        end else begin
-            q_m[1] = q_m[0] ^ din[1];
-            q_m[2] = q_m[1] ^ din[2];
-            q_m[3] = q_m[2] ^ din[3];
-            q_m[4] = q_m[3] ^ din[4];
-            q_m[5] = q_m[4] ^ din[5];
-            q_m[6] = q_m[5] ^ din[6];
-            q_m[7] = q_m[6] ^ din[7];
-            q_m[8] = 1'b1;
-        end
+        q_m[1] = (q_m[0] ^ din[1]) ^ use_xnor;
+        q_m[2] = (q_m[1] ^ din[2]) ^ use_xnor;
+        q_m[3] = (q_m[2] ^ din[3]) ^ use_xnor;
+        q_m[4] = (q_m[3] ^ din[4]) ^ use_xnor;
+        q_m[5] = (q_m[4] ^ din[5]) ^ use_xnor;
+        q_m[6] = (q_m[5] ^ din[6]) ^ use_xnor;
+        q_m[7] = (q_m[6] ^ din[7]) ^ use_xnor;
+        q_m[8] = ~use_xnor;
     end
 
-    // Pipeline stage for crisp 25.2 MHz / 74.25 MHz timing margin
-    logic [8:0] q_m_r;
-    logic [1:0] ctrl_r;
-    logic       de_r;
-    logic [3:0] n1_qm_r, n0_qm_r;
+    // Pipeline stage: store signed half-disparity d_h = n1_qm - 4 (-4..+4, since diff_qm = 2*d_h is always even!)
+    logic [8:0]        q_m_r;
+    logic [1:0]        ctrl_r;
+    logic              de_r;
+    logic signed [3:0] d_h_r;
 
     logic [3:0] n1_qm;
     always_comb begin
@@ -58,57 +48,49 @@ module tmds_encoder (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            q_m_r   <= 9'd0;
-            ctrl_r  <= 2'd0;
-            de_r    <= 1'b0;
-            n1_qm_r <= 4'd0;
-            n0_qm_r <= 4'd0;
+            q_m_r  <= 9'd0;
+            ctrl_r <= 2'd0;
+            de_r   <= 1'b0;
+            d_h_r  <= 4'sd0;
         end else begin
-            q_m_r   <= q_m;
-            ctrl_r  <= ctrl;
-            de_r    <= de;
-            n1_qm_r <= n1_qm;
-            n0_qm_r <= 4'd8 - n1_qm;
+            q_m_r  <= q_m;
+            ctrl_r <= HAS_CTRL ? ctrl : 2'b00;
+            de_r   <= de;
+            d_h_r  <= $signed(n1_qm - 4'd4);
         end
     end
 
-    // Stage 2: DC balance disparity tracker
-    logic signed [4:0] cnt; // running disparity (-8..+8)
-    logic signed [4:0] diff_qm;
-    assign diff_qm = $signed({1'b0, n1_qm_r}) - $signed({1'b0, n0_qm_r});
+    // Stage 2: compact 4-bit half-disparity tracker (cnt_h = cnt / 2 in -4..+4 -> 100% bit-identical DVI 1.0!)
+    logic signed [3:0] cnt_h;
+    wire cnt_zero = (cnt_h == 4'sd0);
+    wire dh_zero  = (d_h_r == 4'sd0);
+    wire same_sgn = (cnt_h[3] == d_h_r[3]);
+    wire inv_data = (cnt_zero || dh_zero) ? ~q_m_r[8] : same_sgn;
+    wire [3:0] adj_val = (cnt_zero || dh_zero) ? 4'd0 :
+                         (inv_data ? {3'b000, q_m_r[8]} : {3'b000, ~q_m_r[8]});
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            cnt  <= 5'sd0;
-            dout <= 10'b1101010100;
+            cnt_h <= 4'sd0;
+            dout  <= 10'b1101010100;
         end else if (!de_r) begin
-            cnt <= 5'sd0;
-            case (ctrl_r)
-                2'b00: dout <= 10'b1101010100;
-                2'b01: dout <= 10'b0010101011;
-                2'b10: dout <= 10'b0101010100;
-                2'b11: dout <= 10'b1010101011;
-            endcase
-        end else begin
-            if (cnt == 5'sd0 || n1_qm_r == 4'd4) begin
-                dout[9]   <= ~q_m_r[8];
-                dout[8]   <= q_m_r[8];
-                dout[7:0] <= q_m_r[8] ? q_m_r[7:0] : ~q_m_r[7:0];
-                if (q_m_r[8] == 1'b0)
-                    cnt <= cnt - diff_qm;
-                else
-                    cnt <= cnt + diff_qm;
-            end else if ((cnt > 5'sd0 && n1_qm_r > 4'd4) || (cnt < 5'sd0 && n1_qm_r < 4'd4)) begin
-                dout[9]   <= 1'b1;
-                dout[8]   <= q_m_r[8];
-                dout[7:0] <= ~q_m_r[7:0];
-                cnt       <= cnt + (q_m_r[8] ? 5'sd2 : 5'sd0) - diff_qm;
+            cnt_h <= 4'sd0;
+            if (HAS_CTRL) begin
+                case (ctrl_r)
+                    2'b00: dout <= 10'b1101010100;
+                    2'b01: dout <= 10'b0010101011;
+                    2'b10: dout <= 10'b0101010100;
+                    2'b11: dout <= 10'b1010101011;
+                endcase
             end else begin
-                dout[9]   <= 1'b0;
-                dout[8]   <= q_m_r[8];
-                dout[7:0] <= q_m_r[7:0];
-                cnt       <= cnt - (q_m_r[8] ? 5'sd0 : 5'sd2) + diff_qm;
+                dout <= 10'b1101010100;
             end
+        end else begin
+            dout[9]   <= inv_data;
+            dout[8]   <= q_m_r[8];
+            dout[7:0] <= inv_data ? ~q_m_r[7:0] : q_m_r[7:0];
+            cnt_h     <= inv_data ? (cnt_h - d_h_r + $signed(adj_val))
+                                  : (cnt_h + d_h_r - $signed(adj_val));
         end
     end
 endmodule
@@ -130,7 +112,7 @@ module gowin_dvi_tx (
 );
     logic [9:0] tmds_ch [0:2];
 
-    tmds_encoder u_enc_b (
+    tmds_encoder #(.HAS_CTRL(1'b1)) u_enc_b (
         .clk   (I_rgb_clk),
         .rst_n (I_rst_n),
         .din   (I_rgb_b),
@@ -139,7 +121,7 @@ module gowin_dvi_tx (
         .dout  (tmds_ch[0])
     );
 
-    tmds_encoder u_enc_g (
+    tmds_encoder #(.HAS_CTRL(1'b0)) u_enc_g (
         .clk   (I_rgb_clk),
         .rst_n (I_rst_n),
         .din   (I_rgb_g),
@@ -148,7 +130,7 @@ module gowin_dvi_tx (
         .dout  (tmds_ch[1])
     );
 
-    tmds_encoder u_enc_r (
+    tmds_encoder #(.HAS_CTRL(1'b0)) u_enc_r (
         .clk   (I_rgb_clk),
         .rst_n (I_rst_n),
         .din   (I_rgb_r),

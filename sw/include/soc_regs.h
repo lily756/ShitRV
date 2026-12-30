@@ -13,8 +13,6 @@
 #define ZEP_FLASH_XIP_SIZE       0x00400000UL
 #define ZEP_PSRAM_INT_BASE       0x80000000UL
 #define ZEP_PSRAM_INT_SIZE       0x00800000UL
-#define ZEP_PSRAM_EXT_BASE       0x80800000UL
-#define ZEP_PSRAM_EXT_SIZE       0x02000000UL
 
 /* APB3 Peripheral Base Addresses & PLIC IRQs */
 #define ZEP_CLINT_BASE       0x02000000UL
@@ -24,9 +22,6 @@
 #define ZEP_SYS_CTRL_BASE       0x10001000UL
 #define ZEP_GPIO_BASE       0x10002000UL
 #define ZEP_IRQ_GPIO           3
-#define ZEP_ADV_TIMER_BASE       0x10003000UL
-#define ZEP_IRQ_ADV_TIMER      4
-#define ZEP_IRQ_ADV_TIMER_ALT   5
 #define ZEP_SPI0_XIP_CTRL_BASE       0x10004000UL
 #define ZEP_IRQ_SPI0_XIP_CTRL  11
 #define ZEP_SPI1_SD_BASE       0x10005000UL
@@ -38,7 +33,6 @@
 #define ZEP_IRQ_DMA_ALT   9
 #define ZEP_DISP_CTRL_BASE       0x10009000UL
 #define ZEP_IRQ_DISP_CTRL      10
-#define ZEP_PSRAM_EXT_CTRL_BASE       0x1000A000UL
 
 /* Framebuffers & Flash Partitions */
 #define ZEP_FB0_HDMI_BASE      0x807A0000UL

@@ -8,15 +8,17 @@
 //   HDMI 640x480@60 FB0 Scanout, ST7789 1.14" IPS FB1 Autonomous Scanout, GW_JTAG RISC-V DM!
 module zeprv_soc #(
     parameter bit    DUAL_ISSUE            = 1'b0,
-    parameter bit    ENABLE_BTB            = 1'b0,
-    parameter bit    ENABLE_EXT_QSPI_PSRAM = 1'b1,
+    parameter bit    ENABLE_BTB            = 1'b1,
     parameter bit    ENABLE_UART_RESCUE    = 1'b0,
+    parameter bit    ENABLE_UART_AUTO_DL   = 1'b1,
     parameter bit    ENABLE_DM             = 1'b0,
     parameter int    SYS_CLK_HZ            = 36_000_000,
     parameter string BOOTROM_HEX           = ""
 ) (
     input  logic        sys_clk,
     input  logic        sys_rst_n,
+    input  logic        clk_mem,        // 2x sys_clk (72 MHz) for high-speed 0xBB Flash XIP
+    input  logic        clk_mem_p,      // Phase-shifted 2x sys_clk (72 MHz, 90 deg) for Flash RX
     input  logic        pix_clk,
     input  logic        pix_rst_n,
 
@@ -27,12 +29,14 @@ module zeprv_soc #(
     output logic        uart0_tx_o,
     input  logic        uart0_rx_i,
 
-    // SPI0 Flash (MSPI Pins 59..62, 0x3B Dual-Output XIP + Command Mode)
+    // SPI0 Flash (MSPI Pins 59..62, 0xBB Dual-I/O CRM XIP + Command Mode)
     output logic        flash_sclk_o,
     output logic        flash_cs_n_o,
     output logic        flash_io0_o,
     output logic        flash_io0_oe,
     input  logic        flash_io0_i,
+    output logic        flash_io1_o,
+    output logic        flash_io1_oe,
     input  logic        flash_io1_i,
 
     // SPI1 TF Card (Pins 36..39, Linux mmc_spi)
@@ -56,12 +60,10 @@ module zeprv_soc #(
     output logic [7:0]  vid_g_o,
     output logic [7:0]  vid_b_o,
 
-    // GPIO & Advanced Timer PWM/Capture
+    // GPIO
     output logic [15:0] gpio_out_o,
     output logic [15:0] gpio_oe_o,
     input  logic [15:0] gpio_in_i,
-    output logic [3:0]  pwm_out_o,
-    input  logic [1:0]  cap_in_i,
 
     // Internal 8 MB SiP PSRAM Native Interface (to Gowin PSRAM_HS or Sim Model)
     input  logic        psram_init_calib_i,
@@ -73,14 +75,6 @@ module zeprv_soc #(
     output logic [7:0]  psram_data_mask_o,
     input  logic [63:0] psram_rd_data_i,
     input  logic        psram_rd_data_valid_i,
-
-    // External 32 MB 4x ESP-PSRAM64H (2-Rank x 8-bit Dual-QPI)
-    output logic        qpsram_clk_o,
-    output logic        qpsram_ce0_n_o,
-    output logic        qpsram_ce1_n_o,
-    output logic [7:0]  qpsram_io_o,
-    output logic [7:0]  qpsram_io_oe,
-    input  logic [7:0]  qpsram_io_i,
 
     // GW_JTAG ER1/ER2 Tunnel (BL702 OpenOCD GDB)
     input  logic        jtag_tck_i,
@@ -103,22 +97,92 @@ module zeprv_soc #(
     localparam logic [7:0] SYS_MHZ_U8 = 8'(SYS_CLK_HZ / 1_000_000);
 
     // -------------------------------------------------------------------------
-    // Force-Download Pin Latch (sampled on reset release!)
+    // Hardware UART0 Auto-Download & Auto-Reboot Detector (~30 LUT4, 0 BSRAM)
+    // Watches u_uart0 RX passively (independent of CPU/Linux state!):
+    //   5A A5 44 4C 33 CC -> AUTO_DL : set auto_dl_flag_r=1, pulse soc_rst_n 64 cycles -> ZEP-DL!
+    //   5A A5 52 53 33 CC -> AUTO_RST: set auto_dl_flag_r=0, pulse soc_rst_n 64 cycles -> Cold Boot!
+    // Keeps PLL0/PLL1 & 8 MB SiP PSRAM_HS continuously locked & calibrated!
     // -------------------------------------------------------------------------
-    logic boot_dl_latched_r, boot_dl_sampled_r;
+    logic       irq_uart0, rsc_active, rsc_tx_valid, rsc_tx_ready, rsc_rx_valid;
+    logic [7:0] rsc_tx_byte, rsc_rx_byte;
+
+    logic [2:0] auto_esc_st;
+    logic       auto_is_dl_r;
+    logic       auto_dl_flag_r;
+    logic [5:0] auto_rst_cnt;
+    logic       soc_rst_n_r;
+
+    wire soc_rst_n = ENABLE_UART_AUTO_DL ? soc_rst_n_r : sys_rst_n;
+
     always_ff @(posedge sys_clk or negedge sys_rst_n) begin
         if (!sys_rst_n) begin
+            auto_esc_st    <= 3'd0;
+            auto_is_dl_r   <= 1'b0;
+            auto_dl_flag_r <= 1'b0;
+            auto_rst_cnt   <= 6'd0;
+            soc_rst_n_r    <= 1'b0;
+        end else if (ENABLE_UART_AUTO_DL) begin
+            if (auto_rst_cnt != 6'd0) begin
+                auto_rst_cnt <= auto_rst_cnt - 6'd1;
+                soc_rst_n_r  <= 1'b0;
+                auto_esc_st  <= 3'd0;
+            end else begin
+                soc_rst_n_r <= 1'b1;
+                if (rsc_rx_valid) begin
+                    case (auto_esc_st)
+                        3'd0: auto_esc_st <= (rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0;
+                        3'd1: auto_esc_st <= (rsc_rx_byte == 8'hA5) ? 3'd2 : ((rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0);
+                        3'd2: begin
+                            if (rsc_rx_byte == 8'h44) begin      // 'D' -> AUTO_DL
+                                auto_is_dl_r <= 1'b1;
+                                auto_esc_st  <= 3'd3;
+                            end else if (rsc_rx_byte == 8'h52) begin // 'R' -> AUTO_RST
+                                auto_is_dl_r <= 1'b0;
+                                auto_esc_st  <= 3'd3;
+                            end else begin
+                                auto_esc_st  <= (rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0;
+                            end
+                        end
+                        3'd3: auto_esc_st <= (rsc_rx_byte == (auto_is_dl_r ? 8'h4C : 8'h53)) ? 3'd4 :
+                                             ((rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0);
+                        3'd4: auto_esc_st <= (rsc_rx_byte == 8'h33) ? 3'd5 :
+                                             ((rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0);
+                        3'd5: begin
+                            if (rsc_rx_byte == 8'hCC) begin
+                                auto_dl_flag_r <= auto_is_dl_r;
+                                auto_rst_cnt   <= 6'd63;
+                                soc_rst_n_r    <= 1'b0;
+                                auto_esc_st    <= 3'd0;
+                            end else begin
+                                auto_esc_st    <= (rsc_rx_byte == 8'h5A) ? 3'd1 : 3'd0;
+                            end
+                        end
+                        default: auto_esc_st <= 3'd0;
+                    endcase
+                end
+            end
+        end else begin
+            soc_rst_n_r <= 1'b1;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Force-Download Pin Latch (sampled on reset release; OR'd with auto_dl_flag_r!)
+    // -------------------------------------------------------------------------
+    logic boot_dl_latched_r, boot_dl_sampled_r;
+    always_ff @(posedge sys_clk or negedge soc_rst_n) begin
+        if (!soc_rst_n) begin
             boot_dl_latched_r <= 1'b0;
             boot_dl_sampled_r <= 1'b0;
         end else if (!boot_dl_sampled_r) begin
-            boot_dl_latched_r <= ~boot_dl_n_i; // Active-low S2 / Pin 25 -> 1 = Force Download!
+            boot_dl_latched_r <= ~boot_dl_n_i || (ENABLE_UART_AUTO_DL && auto_dl_flag_r);
             boot_dl_sampled_r <= 1'b1;
         end
     end
 
     // CPU Reset & Halt aggregation (SysCtrl soft-reset + UART Rescue + GW_JTAG DM)
     logic cpu_soft_rst, rsc_cpu_halt, rsc_cpu_rst, dm_halt_req, dm_ndmreset, cpu_halted;
-    wire  cpu_rst_n = sys_rst_n && !cpu_soft_rst && !rsc_cpu_rst && !dm_ndmreset;
+    wire  cpu_rst_n = soc_rst_n && !cpu_soft_rst && !rsc_cpu_rst && !dm_ndmreset;
 
     // -------------------------------------------------------------------------
     // AXI4 Crossbar Wires (4 Masters x 5 Slaves)
@@ -261,7 +325,7 @@ module zeprv_soc #(
     // -------------------------------------------------------------------------
     axi4_xbar #(.NM(NM), .NS(NS)) u_axi_xbar (
         .clk       (sys_clk),
-        .rst_n     (sys_rst_n),
+        .rst_n     (soc_rst_n),
         .m_awvalid (m_awvalid), .m_awready (m_awready), .m_awaddr  (m_awaddr),
         .m_awlen   (m_awlen),   .m_awsize  (m_awsize),  .m_awburst (m_awburst),
         .m_wvalid  (m_wvalid),  .m_wready  (m_wready),  .m_wdata   (m_wdata),
@@ -288,7 +352,7 @@ module zeprv_soc #(
 
     axi4_to_apb3 u_axi2apb (
         .clk           (sys_clk),
-        .rst_n         (sys_rst_n),
+        .rst_n         (soc_rst_n),
         .s_axi_awvalid (s_awvalid[AXI_S_APB_BRIDGE]), .s_axi_awready (s_awready[AXI_S_APB_BRIDGE]),
         .s_axi_awaddr  (s_awaddr),                    .s_axi_awlen   (s_awlen),
         .s_axi_awsize  (s_awsize),                    .s_axi_awburst (s_awburst),
@@ -329,7 +393,7 @@ module zeprv_soc #(
     // 3. AXI4 Slaves: S0 BootROM, S2 Flash XIP, S3 Internal PSRAM, S4 Ext QPI PSRAM
     // -------------------------------------------------------------------------
     bootrom_axi4 #(.INIT_HEX(BOOTROM_HEX)) u_bootrom (
-        .clk           (sys_clk),                    .rst_n         (sys_rst_n),
+        .clk           (sys_clk),                    .rst_n         (soc_rst_n),
         .s_axi_awvalid (s_awvalid[AXI_S_BOOTROM]),   .s_axi_awready (s_awready[AXI_S_BOOTROM]),
         .s_axi_awaddr  (s_awaddr),                   .s_axi_awlen   (s_awlen),
         .s_axi_awsize  (s_awsize),                   .s_axi_awburst (s_awburst),
@@ -348,7 +412,8 @@ module zeprv_soc #(
 
     logic irq_spi0_xip;
     spi_xip u_spi_xip (
-        .clk           (sys_clk),                    .rst_n         (sys_rst_n),
+        .clk           (sys_clk),                    .rst_n         (soc_rst_n),
+        .clk_mem       (clk_mem),                    .clk_mem_p     (clk_mem_p),
         .s_axi_awvalid (s_awvalid[AXI_S_FLASH_XIP]), .s_axi_awready (s_awready[AXI_S_FLASH_XIP]),
         .s_axi_awaddr  (s_awaddr),                   .s_axi_awlen   (s_awlen),
         .s_axi_awsize  (s_awsize),                   .s_axi_awburst (s_awburst),
@@ -372,11 +437,13 @@ module zeprv_soc #(
         .irq_o         (irq_spi0_xip),
         .flash_sclk_o  (flash_sclk_o), .flash_cs_n_o (flash_cs_n_o),
         .flash_io0_o   (flash_io0_o),  .flash_io0_oe (flash_io0_oe),
-        .flash_io0_i   (flash_io0_i),  .flash_io1_i  (flash_io1_i)
+        .flash_io0_i   (flash_io0_i),
+        .flash_io1_o   (flash_io1_o),  .flash_io1_oe (flash_io1_oe),
+        .flash_io1_i   (flash_io1_i)
     );
 
     psram_axi4 u_psram_int (
-        .clk                   (sys_clk),                    .rst_n         (sys_rst_n),
+        .clk                   (sys_clk),                    .rst_n         (soc_rst_n),
         .s_axi_awvalid         (s_awvalid[AXI_S_PSRAM_INT]), .s_axi_awready (s_awready[AXI_S_PSRAM_INT]),
         .s_axi_awaddr          (s_awaddr),                   .s_axi_awlen   (s_awlen),
         .s_axi_awsize          (s_awsize),                   .s_axi_awburst (s_awburst),
@@ -402,63 +469,11 @@ module zeprv_soc #(
         .psram_rd_data_valid_i (psram_rd_data_valid_i)
     );
 
-    generate
-        if (ENABLE_EXT_QSPI_PSRAM) begin : g_ext_psram
-            qspi_psram_ext u_psram_ext (
-                .clk           (sys_clk),                    .rst_n         (sys_rst_n),
-                .s_axi_awvalid (s_awvalid[AXI_S_PSRAM_EXT]), .s_axi_awready (s_awready[AXI_S_PSRAM_EXT]),
-                .s_axi_awaddr  (s_awaddr),                   .s_axi_awlen   (s_awlen),
-                .s_axi_awsize  (s_awsize),                   .s_axi_awburst (s_awburst),
-                .s_axi_wvalid  (s_wvalid[AXI_S_PSRAM_EXT]),  .s_axi_wready  (s_wready[AXI_S_PSRAM_EXT]),
-                .s_axi_wdata   (s_wdata),                    .s_axi_wstrb   (s_wstrb),
-                .s_axi_wlast   (s_wlast),
-                .s_axi_bvalid  (s_bvalid[AXI_S_PSRAM_EXT]),  .s_axi_bready  (s_bready[AXI_S_PSRAM_EXT]),
-                .s_axi_bresp   (s_bresp[AXI_S_PSRAM_EXT]),
-                .s_axi_arvalid (s_arvalid[AXI_S_PSRAM_EXT]), .s_axi_arready (s_arready[AXI_S_PSRAM_EXT]),
-                .s_axi_araddr  (s_araddr),                   .s_axi_arlen   (s_arlen),
-                .s_axi_arsize  (s_arsize),                   .s_axi_arburst (s_arburst),
-                .s_axi_rvalid  (s_rvalid[AXI_S_PSRAM_EXT]),  .s_axi_rready  (s_rready[AXI_S_PSRAM_EXT]),
-                .s_axi_rdata   (s_rdata[AXI_S_PSRAM_EXT]),   .s_axi_rresp   (s_rresp[AXI_S_PSRAM_EXT]),
-                .s_axi_rlast   (s_rlast[AXI_S_PSRAM_EXT]),
-                .psel          (apb_psel[APB_S_PSRAM_EXT_CTRL]),
-                .penable       (apb_penable), .pwrite (apb_pwrite), .paddr (apb_paddr),
-                .pwdata        (apb_pwdata),  .pstrb  (apb_pstrb),
-                .prdata        (apb_prdata[APB_S_PSRAM_EXT_CTRL]),
-                .pready        (apb_pready[APB_S_PSRAM_EXT_CTRL]),
-                .pslverr       (apb_pslverr[APB_S_PSRAM_EXT_CTRL]),
-                .qpsram_clk_o   (qpsram_clk_o),
-                .qpsram_ce0_n_o (qpsram_ce0_n_o),
-                .qpsram_ce1_n_o (qpsram_ce1_n_o),
-                .qpsram_io_o    (qpsram_io_o),
-                .qpsram_io_oe   (qpsram_io_oe),
-                .qpsram_io_i    (qpsram_io_i)
-            );
-        end else begin : g_no_ext_psram
-            assign s_awready[AXI_S_PSRAM_EXT]        = 1'b1;
-            assign s_wready[AXI_S_PSRAM_EXT]         = 1'b1;
-            assign s_bvalid[AXI_S_PSRAM_EXT]         = 1'b0;
-            assign s_bresp[AXI_S_PSRAM_EXT]          = 2'b11;
-            assign s_arready[AXI_S_PSRAM_EXT]        = 1'b1;
-            assign s_rvalid[AXI_S_PSRAM_EXT]         = 1'b0;
-            assign s_rdata[AXI_S_PSRAM_EXT]          = 32'd0;
-            assign s_rresp[AXI_S_PSRAM_EXT]          = 2'b11;
-            assign s_rlast[AXI_S_PSRAM_EXT]          = 1'b1;
-            assign apb_prdata[APB_S_PSRAM_EXT_CTRL]  = 32'd0;
-            assign apb_pready[APB_S_PSRAM_EXT_CTRL]  = 1'b1;
-            assign apb_pslverr[APB_S_PSRAM_EXT_CTRL] = 1'b0;
-            assign qpsram_clk_o   = 1'b0;
-            assign qpsram_ce0_n_o = 1'b1;
-            assign qpsram_ce1_n_o = 1'b1;
-            assign qpsram_io_o    = 8'd0;
-            assign qpsram_io_oe   = 8'd0;
-        end
-    endgenerate
-
     // -------------------------------------------------------------------------
-    // 4. APB3 Peripherals: CLINT, PLIC, UART0 + Rescue, SysCtrl, GPIO, AdvTimer, SPI1-SD
+    // 4. APB3 Peripherals: CLINT, PLIC, UART0 + Rescue, SysCtrl, GPIO, SPI1-SD
     // -------------------------------------------------------------------------
     clint #(.TICK_DIV(MTIME_DIV)) u_clint (
-        .clk           (sys_clk),                    .rst_n         (sys_rst_n),
+        .clk           (sys_clk),                    .rst_n         (soc_rst_n),
         .psel          (apb_psel[APB_S_CLINT]),      .penable       (apb_penable),
         .pwrite        (apb_pwrite),                 .paddr         (apb_paddr),
         .pwdata        (apb_pwdata),                 .pstrb         (apb_pstrb),
@@ -471,7 +486,7 @@ module zeprv_soc #(
 
     logic [15:1] plic_irqs;
     plic #(.N_IRQS(N_PLIC_IRQS)) u_plic (
-        .clk         (sys_clk),                 .rst_n       (sys_rst_n),
+        .clk         (sys_clk),                 .rst_n       (soc_rst_n),
         .psel        (apb_psel[APB_S_PLIC]),    .penable     (apb_penable),
         .pwrite      (apb_pwrite),              .paddr       (apb_paddr),
         .pwdata      (apb_pwdata),              .pstrb       (apb_pstrb),
@@ -482,11 +497,8 @@ module zeprv_soc #(
         .irq_s_ext_o (irq_s_ext)
     );
 
-    logic       irq_uart0, rsc_active, rsc_tx_valid, rsc_tx_ready, rsc_rx_valid;
-    logic [7:0] rsc_tx_byte, rsc_rx_byte;
-
     uart_16550 #(.DEFAULT_DIV(UART_DEF_DIV)) u_uart0 (
-        .clk               (sys_clk),                  .rst_n             (sys_rst_n),
+        .clk               (sys_clk),                  .rst_n             (soc_rst_n),
         .psel              (apb_psel[APB_S_UART0]),    .penable           (apb_penable),
         .pwrite            (apb_pwrite),               .paddr             (apb_paddr),
         .pwdata            (apb_pwdata),               .pstrb             (apb_pstrb),
@@ -503,7 +515,7 @@ module zeprv_soc #(
     generate
         if (ENABLE_UART_RESCUE) begin : g_uart_rescue
             uart_boot_bridge u_uart_rescue (
-                .clk            (sys_clk),      .rst_n          (sys_rst_n),
+                .clk            (sys_clk),      .rst_n          (soc_rst_n),
                 .rx_valid_i     (rsc_rx_valid), .rx_byte_i      (rsc_rx_byte),
                 .rescue_active_o(rsc_active),
                 .tx_valid_o     (rsc_tx_valid), .tx_byte_o      (rsc_tx_byte), .tx_ready_i (rsc_tx_ready),
@@ -531,7 +543,7 @@ module zeprv_soc #(
     endgenerate
 
     sys_ctrl #(.DUAL_ISSUE(DUAL_ISSUE), .ENABLE_BTB(ENABLE_BTB), .SYS_MHZ(SYS_MHZ_U8)) u_sys_ctrl (
-        .clk                (sys_clk),                    .rst_n              (sys_rst_n),
+        .clk                (sys_clk),                    .rst_n              (soc_rst_n),
         .psel               (apb_psel[APB_S_SYS_CTRL]),   .penable            (apb_penable),
         .pwrite             (apb_pwrite),                 .paddr              (apb_paddr),
         .pwdata             (apb_pwdata),                 .pstrb              (apb_pstrb),
@@ -547,7 +559,7 @@ module zeprv_soc #(
     assign gpio_out_o = {8'd0, gpio_out_w};
     assign gpio_oe_o  = {8'd0, gpio_oe_w};
     gpio #(.WIDTH(8)) u_gpio (
-        .clk        (sys_clk),                 .rst_n      (sys_rst_n),
+        .clk        (sys_clk),                 .rst_n      (soc_rst_n),
         .psel       (apb_psel[APB_S_GPIO]),    .penable    (apb_penable),
         .pwrite     (apb_pwrite),              .paddr      (apb_paddr),
         .pwdata     (apb_pwdata),              .pstrb      (apb_pstrb),
@@ -557,21 +569,9 @@ module zeprv_soc #(
         .gpio_in_i  (gpio_in_i[7:0]),          .irq_o      (irq_gpio)
     );
 
-    logic irq_tim_upd, irq_tim_cc;
-    adv_timer u_adv_timer (
-        .clk       (sys_clk),                      .rst_n     (sys_rst_n),
-        .psel      (apb_psel[APB_S_ADV_TIMER]),    .penable   (apb_penable),
-        .pwrite    (apb_pwrite),                   .paddr     (apb_paddr),
-        .pwdata    (apb_pwdata),                   .pstrb     (apb_pstrb),
-        .prdata    (apb_prdata[APB_S_ADV_TIMER]),  .pready    (apb_pready[APB_S_ADV_TIMER]),
-        .pslverr   (apb_pslverr[APB_S_ADV_TIMER]),
-        .pwm_out_o (pwm_out_o),                    .cap_in_i  (cap_in_i),
-        .irq_upd_o (irq_tim_upd),                  .irq_cc_o  (irq_tim_cc)
-    );
-
     logic irq_spi1_sd;
     spi_master u_spi1_sd (
-        .clk        (sys_clk),                    .rst_n      (sys_rst_n),
+        .clk        (sys_clk),                    .rst_n      (soc_rst_n),
         .psel       (apb_psel[APB_S_SPI1_SD]),    .penable    (apb_penable),
         .pwrite     (apb_pwrite),                 .paddr      (apb_paddr),
         .pwdata     (apb_pwdata),                 .pstrb      (apb_pstrb),
@@ -631,8 +631,8 @@ module zeprv_soc #(
     assign dma_rlast     = m_rlast[1];
     assign m_rready[1]   = m1_rd_owner_lcd ? 1'b1 : dma_rready;
 
-    always_ff @(posedge sys_clk or negedge sys_rst_n) begin
-        if (!sys_rst_n) begin
+    always_ff @(posedge sys_clk or negedge soc_rst_n) begin
+        if (!soc_rst_n) begin
             m1_rd_active    <= 1'b0;
             m1_rd_owner_lcd <= 1'b0;
         end else if (!m1_rd_active) begin
@@ -649,7 +649,7 @@ module zeprv_soc #(
     end
 
     dma_engine u_dma (
-        .clk           (sys_clk),                .rst_n         (sys_rst_n),
+        .clk           (sys_clk),                .rst_n         (soc_rst_n),
         .psel          (apb_psel[APB_S_DMA]),    .penable       (apb_penable),
         .pwrite        (apb_pwrite),             .paddr         (apb_paddr),
         .pwdata        (apb_pwdata),             .pstrb         (apb_pstrb),
@@ -671,7 +671,7 @@ module zeprv_soc #(
     );
 
     hdmi_scanout u_hdmi (
-        .sys_clk       (sys_clk),                      .sys_rst_n     (sys_rst_n),
+        .sys_clk       (sys_clk),                      .sys_rst_n     (soc_rst_n),
         .psel          (apb_psel[APB_S_DISP_CTRL]),    .penable       (apb_penable),
         .pwrite        (apb_pwrite),                   .paddr         (apb_paddr),
         .pwdata        (apb_pwdata),                   .pstrb         (apb_pstrb),
@@ -690,20 +690,25 @@ module zeprv_soc #(
         .vid_g_o       (vid_g_o),                      .vid_b_o       (vid_b_o)
     );
 
+    // 0-BSRAM ips_dirty hardware write snoop: watches CPU & LVGL DMA writes to 0x807D_0000..0x807F_FFFF!
+    wire ips_fb_dirty_wr = s_wvalid[AXI_S_PSRAM_INT] && s_wready[AXI_S_PSRAM_INT] &&
+                           (s_awaddr[22:16] >= 7'h7D);
+
     st7789_ctrl u_st7789 (
-        .clk         (sys_clk),                    .rst_n       (sys_rst_n),
-        .psel        (apb_psel[APB_S_SPI2_LCD]),   .penable     (apb_penable),
-        .pwrite      (apb_pwrite),                 .paddr       (apb_paddr),
-        .pwdata      (apb_pwdata),                 .pstrb       (apb_pstrb),
-        .prdata      (apb_prdata[APB_S_SPI2_LCD]), .pready      (apb_pready[APB_S_SPI2_LCD]),
-        .pslverr     (apb_pslverr[APB_S_SPI2_LCD]),
-        .irq_o       (irq_lcd_done),
-        .fb_req_o    (lcd_fb_req),                 .fb_addr_o   (lcd_fb_addr),
-        .fb_len_o    (lcd_fb_len),                 .fb_gnt_i    (lcd_fb_gnt),
-        .fb_rvalid_i (lcd_fb_rvalid),              .fb_rdata_i  (lcd_fb_rdata),
-        .lcd_clk_o   (lcd_clk_o),                  .lcd_mosi_o  (lcd_mosi_o),
-        .lcd_cs_n_o  (lcd_cs_n_o),                 .lcd_dc_o    (lcd_dc_o),
-        .lcd_rst_n_o (lcd_rst_n_o)
+        .clk           (sys_clk),                    .rst_n       (soc_rst_n),
+        .psel          (apb_psel[APB_S_SPI2_LCD]),   .penable     (apb_penable),
+        .pwrite        (apb_pwrite),                 .paddr       (apb_paddr),
+        .pwdata        (apb_pwdata),                 .pstrb       (apb_pstrb),
+        .prdata        (apb_prdata[APB_S_SPI2_LCD]), .pready      (apb_pready[APB_S_SPI2_LCD]),
+        .pslverr       (apb_pslverr[APB_S_SPI2_LCD]),
+        .irq_o         (irq_lcd_done),
+        .fb_req_o      (lcd_fb_req),                 .fb_addr_o   (lcd_fb_addr),
+        .fb_len_o      (lcd_fb_len),                 .fb_gnt_i    (lcd_fb_gnt),
+        .fb_rvalid_i   (lcd_fb_rvalid),              .fb_rdata_i  (lcd_fb_rdata),
+        .fb_dirty_wr_i (ips_fb_dirty_wr),
+        .lcd_clk_o     (lcd_clk_o),                  .lcd_mosi_o  (lcd_mosi_o),
+        .lcd_cs_n_o    (lcd_cs_n_o),                 .lcd_dc_o    (lcd_dc_o),
+        .lcd_rst_n_o   (lcd_rst_n_o)
     );
 
     // -------------------------------------------------------------------------
@@ -712,7 +717,7 @@ module zeprv_soc #(
     generate
         if (ENABLE_DM) begin : g_dm
             riscv_dm u_dm (
-                .clk            (sys_clk),        .rst_n          (sys_rst_n),
+                .clk            (sys_clk),        .rst_n          (soc_rst_n),
                 .dbg_halt_req_o (dm_halt_req),    .dbg_ndmreset_o (dm_ndmreset),
                 .dbg_halted_i   (cpu_halted),
                 .jtag_tck_i     (jtag_tck_i),     .jtag_tdi_i     (jtag_tdi_i),
@@ -735,8 +740,8 @@ module zeprv_soc #(
     assign plic_irqs[1]  = irq_uart0;
     assign plic_irqs[2]  = 1'b0;
     assign plic_irqs[3]  = irq_gpio;
-    assign plic_irqs[4]  = irq_tim_upd;
-    assign plic_irqs[5]  = irq_tim_cc;
+    assign plic_irqs[4]  = 1'b0;
+    assign plic_irqs[5]  = 1'b0;
     assign plic_irqs[6]  = irq_spi1_sd;
     assign plic_irqs[7]  = irq_lcd_done;
     assign plic_irqs[8]  = irq_dma0;

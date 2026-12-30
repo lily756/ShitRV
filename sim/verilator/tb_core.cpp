@@ -153,16 +153,18 @@ struct SimMemory {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    std::string elf_path;
+    std::string elf_path, trace_out_path;
     uint64_t max_cycles = 500000;
     int ram_lat = 2, flash_lat = 10;
-    bool quiet = false, trace = false, trace_traps = false;
+    bool quiet = false, trace = false, trace_traps = false, cpi_stack = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--max-cycles" && i + 1 < argc) max_cycles = std::stoull(argv[++i]);
         else if (a == "--ram-lat" && i + 1 < argc) ram_lat = std::stoi(argv[++i]);
         else if (a == "--flash-lat" && i + 1 < argc) flash_lat = std::stoi(argv[++i]);
+        else if (a == "--trace-out" && i + 1 < argc) trace_out_path = argv[++i];
+        else if (a == "--cpi-stack") cpi_stack = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--trace") trace = true;
         else if (a == "--trace-traps") trace_traps = true;
@@ -212,6 +214,24 @@ int main(int argc, char** argv) {
 
     uint64_t cycles = 0, instret = 0;
     uint64_t ic_hits = 0, ic_misses = 0, dc_hits = 0, dc_misses = 0, br_mispreds = 0;
+    std::ofstream trace_ofs;
+    uint64_t trace_cnt = 0;
+    if (!trace_out_path.empty()) {
+        trace_ofs.open(trace_out_path, std::ios::binary);
+    }
+    struct __attribute__((packed)) TraceRec {
+        uint32_t pc;
+        uint32_t pa_pc;
+        uint32_t mem_va;
+        uint32_t mem_pa;
+        uint16_t flags;
+        uint8_t  rd;
+        uint8_t  rs1;
+        uint8_t  rs2;
+        uint8_t  shamt;
+        uint8_t  priv;
+        uint8_t  satp_en;
+    };
 
     for (cycles = 0; cycles < max_cycles; ++cycles) {
         mem.mtime = cycles;
@@ -234,7 +254,7 @@ int main(int argc, char** argv) {
                 fire_resp = true;
                 bool err = false;
                 if (bus_we) {
-                    mem.write32(bus_addr, bus_wdata, bus_wstrb, err);
+                    mem.write32(bus_addr, dut->bus_wdata_o, dut->bus_wstrb_o, err);
                     dut->bus_rdata_i = 0;
                 } else {
                     dut->bus_rdata_i = mem.read32(bus_addr, err);
@@ -283,10 +303,10 @@ int main(int argc, char** argv) {
             std::printf("c=%2llu fpc=%08x ifq=%u ex0=%u(%08x raw=%08x) trap=%u cause=%u wb=%u\n",
                 (unsigned long long)cycles,
                 r->zeprv_core__DOT__fetch_pc,
-                (unsigned)r->zeprv_core__DOT__ifq_cnt,
+                (unsigned)r->zeprv_core__DOT__id0_valid,
                 (unsigned)r->zeprv_core__DOT__ex0_valid,
                 r->zeprv_core__DOT__ex0_pc,
-                r->zeprv_core__DOT__ex0_raw_inst,
+                (unsigned)r->zeprv_core__DOT__ex0_csr_addr,
                 (unsigned)r->zeprv_core__DOT__trap_en,
                 (unsigned)r->zeprv_core__DOT__trap_cause,
                 (unsigned)dut->perf_retire_o);
@@ -299,6 +319,26 @@ int main(int argc, char** argv) {
         dc_hits     += dut->perf_dc_hit_o;
         dc_misses   += dut->perf_dc_miss_o;
         br_mispreds += dut->perf_br_mispred_o;
+
+        if (trace_ofs.is_open() && dut->rootp->zeprv_core__DOT__sim_tr_valid) {
+            auto* r = dut->rootp;
+            TraceRec tr;
+            tr.pc      = r->zeprv_core__DOT__sim_tr_pc;
+            tr.pa_pc   = tr.pc; // Bare-metal bench runs with satp=0
+            uint16_t fl = (uint16_t)r->zeprv_core__DOT__sim_tr_flags;
+            bool is_mem = (fl & 0x000Eu) != 0;
+            tr.mem_va  = is_mem ? r->zeprv_core__DOT__sim_tr_mem_va : r->zeprv_core__DOT__sim_tr_br_tgt;
+            tr.mem_pa  = tr.mem_va;
+            tr.flags   = fl;
+            tr.rd      = (uint8_t)r->zeprv_core__DOT__sim_tr_rd;
+            tr.rs1     = (uint8_t)r->zeprv_core__DOT__sim_tr_rs1;
+            tr.rs2     = (uint8_t)r->zeprv_core__DOT__sim_tr_rs2;
+            tr.shamt   = (uint8_t)r->zeprv_core__DOT__sim_tr_shamt;
+            tr.priv    = (uint8_t)r->zeprv_core__DOT__sim_tr_priv;
+            tr.satp_en = (r->zeprv_core__DOT__sim_tr_satp >> 31) & 1u;
+            trace_ofs.write(reinterpret_cast<const char*>(&tr), sizeof(tr));
+            trace_cnt++;
+        }
 
         // Advance bus state
         if (fire_resp) {
@@ -345,6 +385,35 @@ int main(int argc, char** argv) {
         std::cout << "[DONE] " << elf_path << " | cyc=" << cycles << " inst=" << instret
                   << " IPC=" << ipc << " I$=" << ic_hr << "% D$=" << dc_hr
                   << "% br_flush=" << br_mispreds << "\n";
+    }
+
+    if (cpi_stack) {
+        auto* r = dut->rootp;
+        double tot = r->zeprv_core__DOT__sim_cyc_total ? (double)r->zeprv_core__DOT__sim_cyc_total : 1.0;
+        double ins = r->zeprv_core__DOT__sim_cyc_retire ? (double)r->zeprv_core__DOT__sim_cyc_retire : 1.0;
+        auto pr = [&](const char* name, uint64_t v) {
+            std::printf("  %-18s: %10llu cyc  (%5.2f%% | CPI +%6.3f)\n",
+                name, (unsigned long long)v, 100.0 * v / tot, (double)v / ins);
+        };
+        std::printf("[CPI_STACK] %s | total=%llu retire=%llu IPC=%.4f CPI=%.3f trace=%llu\n",
+            elf_path.c_str(),
+            (unsigned long long)r->zeprv_core__DOT__sim_cyc_total,
+            (unsigned long long)r->zeprv_core__DOT__sim_cyc_retire,
+            ins / tot, tot / ins, (unsigned long long)trace_cnt);
+        pr("retire",        r->zeprv_core__DOT__sim_cyc_retire);
+        pr("ic_miss_xip",   r->zeprv_core__DOT__sim_cyc_ic_miss_xip);
+        pr("ic_miss_ram",   r->zeprv_core__DOT__sim_cyc_ic_miss_ram);
+        pr("dc_wt_write",   r->zeprv_core__DOT__sim_cyc_dc_wt_write);
+        pr("dc_rd_miss",    r->zeprv_core__DOT__sim_cyc_dc_rd_miss);
+        pr("dc_hit_oh",     r->zeprv_core__DOT__sim_cyc_dc_hit_oh);
+        pr("tlb_ptw",       r->zeprv_core__DOT__sim_cyc_tlb_ptw);
+        pr("fence_i",       r->zeprv_core__DOT__sim_cyc_fence_i);
+        pr("muldiv",        r->zeprv_core__DOT__sim_cyc_muldiv);
+        pr("shift",         r->zeprv_core__DOT__sim_cyc_shift);
+        pr("csr",           r->zeprv_core__DOT__sim_cyc_csr);
+        pr("load_use",      r->zeprv_core__DOT__sim_cyc_load_use);
+        pr("br_trap_flush", r->zeprv_core__DOT__sim_cyc_br_trap_flush);
+        pr("fe_other",      r->zeprv_core__DOT__sim_cyc_fe_other);
     }
 
     delete dut;

@@ -10,8 +10,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SIM_OUT = ROOT / "sim/out"
 
 CORE_SRCS = [
+    "rtl/prim/gw1nr9_prim.sv",
     "rtl/core/zeprv_pkg.sv",
-    "rtl/core/zeprv_rvc_dec.sv",
     "rtl/core/zeprv_muldiv.sv",
     "rtl/core/zeprv_rf.sv",
     "rtl/core/zeprv_bpu.sv",
@@ -30,14 +30,12 @@ SOC_SRCS = CORE_SRCS + [
     "rtl/soc/apb3_intercon.sv",
     "rtl/soc/bootrom_axi4.sv",
     "rtl/soc/psram_axi4.sv",
-    "rtl/soc/qspi_psram_ext.sv",
     "rtl/periph/clint.sv",
     "rtl/periph/plic.sv",
     "rtl/periph/uart_16550.sv",
     "rtl/periph/uart_boot_bridge.sv",
     "rtl/periph/sys_ctrl.sv",
     "rtl/periph/gpio.sv",
-    "rtl/periph/adv_timer.sv",
     "rtl/periph/spi_master.sv",
     "rtl/periph/spi_xip.sv",
     "rtl/periph/dma_engine.sv",
@@ -93,10 +91,10 @@ def build_core(dual_issue: int, enable_btb: int = 0) -> pathlib.Path:
     return exe
 
 
-def build_soc(dual_issue: int = 0, enable_btb: int = 1, enable_ext_ram: int = 1,
+def build_soc(dual_issue: int = 0, enable_btb: int = 1, enable_ext_ram: int = 0,
               bootrom_hex: str = "sw/bootrom/bootrom.hex") -> pathlib.Path:
     SIM_OUT.mkdir(parents=True, exist_ok=True)
-    tag = f"soc_m{2 if dual_issue else 1}_b{enable_btb}_e{enable_ext_ram}"
+    tag = f"soc_m{2 if dual_issue else 1}_b{enable_btb}"
     obj_dir = SIM_OUT / f"obj_{tag}"
     exe = obj_dir / f"Vzeprv_{tag}"
     hex_abs = str((ROOT / bootrom_hex).resolve())
@@ -107,7 +105,6 @@ def build_soc(dual_issue: int = 0, enable_btb: int = 1, enable_ext_ram: int = 1,
         "-Wno-PINCONNECTEMPTY", "-Wno-BLKSEQ", "-Wno-DECLFILENAME",
         f"-GDUAL_ISSUE={dual_issue}",
         f"-GENABLE_BTB={enable_btb}",
-        f"-GENABLE_EXT_QSPI_PSRAM={enable_ext_ram}",
         f'-GBOOTROM_HEX="{hex_abs}"',
         "--Mdir", str(obj_dir), "--top-module", "zeprv_soc",
         "-DSIMULATION", "-o", exe.name, *SOC_SRCS, "sim/verilator/tb_soc.cpp",

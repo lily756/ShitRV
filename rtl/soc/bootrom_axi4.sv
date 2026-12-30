@@ -1,4 +1,4 @@
-// ZEP-RV32 4 KB BSRAM BootROM on Standard AMBA AXI4 (2 BSRAM, ~35 LUT4)
+// ZEP-RV32 2 KB BSRAM BootROM on Standard AMBA AXI4 (1 pROM BSRAM, ~35 LUT4)
 // Supports full INCR burst reads for 32B I-Cache refills; returns SLVERR on writes.
 module bootrom_axi4 #(
     parameter string INIT_HEX = ""
@@ -36,27 +36,29 @@ module bootrom_axi4 #(
     output logic [1:0]  s_axi_rresp,
     output logic        s_axi_rlast
 );
-    // 1024 x 32-bit ROM (2 Gowin 18Kb BSRAMs)
-    logic [31:0] rom_mem [0:1023] /* synthesis syn_ramstyle = "block_ram" */;
+    // 512 x 32-bit ROM (1 Gowin 18Kb pROM BSRAM!)
+    logic [31:0] rom_mem [0:511] /* synthesis syn_ramstyle = "block_ram" */;
 
-    initial begin
-        if (INIT_HEX != "") begin
-            $readmemh(INIT_HEX, rom_mem);
-        end else begin
-            for (int i = 0; i < 1024; i++) rom_mem[i] = 32'h0000_0013;
+    generate
+        if (INIT_HEX != "") begin : g_hex
+            initial $readmemh(INIT_HEX, rom_mem);
+        end else begin : g_nop
+            initial begin
+                for (int i = 0; i < 512; i++) rom_mem[i] = 32'h0000_0013;
+            end
         end
-    end
+    endgenerate
 
     // Read Burst FSM
     logic        rd_active;
-    logic [9:0]  rd_word_addr;
+    logic [8:0]  rd_word_addr;
     logic [7:0]  rd_beats_rem;
     logic [31:0] rom_q;
 
-    logic [9:0]  next_raddr;
+    logic [8:0]  next_raddr;
     assign s_axi_arready = !rd_active;
-    assign next_raddr    = (!rd_active) ? s_axi_araddr[11:2] :
-                           (s_axi_rready ? (rd_word_addr + 10'd1) : rd_word_addr);
+    assign next_raddr    = (!rd_active) ? s_axi_araddr[10:2] :
+                           (s_axi_rready ? (rd_word_addr + 9'd1) : rd_word_addr);
 
     always_ff @(posedge clk) begin
         rom_q <= rom_mem[next_raddr];
@@ -77,21 +79,21 @@ module bootrom_axi4 #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rd_active    <= 1'b0;
-            rd_word_addr <= 10'd0;
+            rd_word_addr <= 9'd0;
             rd_beats_rem <= 8'd0;
             wr_st        <= 2'd0;
         end else begin
             if (!rd_active) begin
                 if (s_axi_arvalid) begin
                     rd_active    <= 1'b1;
-                    rd_word_addr <= s_axi_araddr[11:2];
+                    rd_word_addr <= s_axi_araddr[10:2];
                     rd_beats_rem <= s_axi_arlen;
                 end
             end else if (s_axi_rready) begin
                 if (rd_beats_rem == 8'd0) begin
                     rd_active <= 1'b0;
                 end else begin
-                    rd_word_addr <= rd_word_addr + 10'd1;
+                    rd_word_addr <= rd_word_addr + 9'd1;
                     rd_beats_rem <= rd_beats_rem - 8'd1;
                 end
             end

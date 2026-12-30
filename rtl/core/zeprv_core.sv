@@ -65,12 +65,13 @@ module zeprv_core #(
     logic        fence_i_dcache_done;
 
     // MMU <-> I-Cache / D-Cache / PTW
-    logic        itlb_lookup_en, itlb_req, itlb_hit, itlb_fault, itlb_cacheable;
+    logic        itlb_lookup_en, itlb_req, itlb_comb_pa12, itlb_hit, itlb_fault, itlb_cacheable;
     logic [31:0] itlb_lookup_va, itlb_va, itlb_pa;
-    logic [14:0] itlb_pa_tag;
-    logic        dtlb_lookup_en, dtlb_lookup_we, dtlb_req, dtlb_is_store, dtlb_hit, dtlb_fault, dtlb_cacheable;
+    logic [12:0] itlb_pa_tag;
+    logic        dtlb_lookup_en, dtlb_lookup_we, dtlb_req, dtlb_is_store, dtlb_hit, dtlb_fault, dtlb_cacheable, dtlb_is_wb_ram;
+    logic        dtlb_trans_en, dtlb_m1;
     logic [31:0] dtlb_lookup_va, dtlb_va, dtlb_pa;
-    logic [14:0] dtlb_pa_tag;
+    logic [12:0] dtlb_pa_tag, dtlb_tag0, dtlb_tag1;
 
     logic        ptw_req, ptw_gnt, ptw_rvalid, ptw_err;
     logic [31:0] ptw_addr, ptw_rdata;
@@ -89,6 +90,7 @@ module zeprv_core #(
         .i_lookup_va_i    (itlb_lookup_va),
         .i_req_i          (itlb_req),
         .i_va_i           (itlb_va),
+        .i_comb_pa12_o    (itlb_comb_pa12),
         .i_hit_o          (itlb_hit),
         .i_pa_o           (itlb_pa),
         .i_pa_tag_o       (itlb_pa_tag),
@@ -103,7 +105,12 @@ module zeprv_core #(
         .d_hit_o          (dtlb_hit),
         .d_pa_o           (dtlb_pa),
         .d_pa_tag_o       (dtlb_pa_tag),
+        .d_trans_en_o     (dtlb_trans_en),
+        .d_tlb_m1_o       (dtlb_m1),
+        .d_tag0_o         (dtlb_tag0),
+        .d_tag1_o         (dtlb_tag1),
         .d_cacheable_o    (dtlb_cacheable),
+        .d_is_wb_ram_o    (dtlb_is_wb_ram),
         .d_fault_o        (dtlb_fault),
         .ptw_req_o        (ptw_req),
         .ptw_addr_o       (ptw_addr),
@@ -125,7 +132,7 @@ module zeprv_core #(
     logic [31:0] next_redirect_pc,    redirect_pc_r;
     // Registered BTB redirect (flushes ONLY 1 speculative fetch in I-Cache, keeps IFQ/ID/EX!)
     logic        btb_flush_r;
-    logic [31:0] btb_redir_pc_r;
+    logic [22:0] btb_redir_lo_r;
 
     zeprv_icache #(.WIDE_64(DUAL_ISSUE)) u_icache (
         .clk               (clk),
@@ -143,6 +150,7 @@ module zeprv_core #(
         .itlb_lookup_va_o  (itlb_lookup_va),
         .itlb_req_o        (itlb_req),
         .itlb_va_o         (itlb_va),
+        .itlb_comb_pa12_i  (itlb_comb_pa12),
         .itlb_hit_i        (itlb_hit),
         .itlb_pa_i         (itlb_pa),
         .itlb_pa_tag_i     (itlb_pa_tag),
@@ -208,7 +216,12 @@ module zeprv_core #(
         .dtlb_hit_i        (dtlb_hit),
         .dtlb_pa_i         (dtlb_pa),
         .dtlb_pa_tag_i     (dtlb_pa_tag),
+        .dtlb_trans_en_i   (dtlb_trans_en),
+        .dtlb_m1_i         (dtlb_m1),
+        .dtlb_tag0_i       (dtlb_tag0),
+        .dtlb_tag1_i       (dtlb_tag1),
         .dtlb_cacheable_i  (dtlb_cacheable),
+        .dtlb_is_wb_ram_i  (dtlb_is_wb_ram),
         .dtlb_fault_i      (dtlb_fault),
         .ptw_req_i         (ptw_req),
         .ptw_addr_i        (ptw_addr),
@@ -272,6 +285,10 @@ module zeprv_core #(
                 bus_len_o  = ic_mem_len;
                 ic_mem_gnt = bus_gnt_i;
             end
+        end else if (arb_owner == ARB_DC) begin
+            // Stream multi-beat write data continuously to core_to_axi4 during 32B WB eviction!
+            bus_wdata_o = dc_mem_wdata;
+            bus_wstrb_o = dc_mem_wstrb;
         end
     end
 
@@ -313,34 +330,24 @@ module zeprv_core #(
     end
 
     // =========================================================================
-    // 2. Frontend: Fetch PC + 8x16-bit Halfword Align Queue (IFQ) + RVC Stage
-    //    - M1 (DUAL_ISSUE=0): Even-Odd Banked 4x16 RAM16SDP4 SSRAM (~96 LUT4 vs ~750 LUT4!)
-    //    - M2 (DUAL_ISSUE=1): 8-halfword circular FF buffer (supports 4-hw push + 4-hw pop)
+    // 2. Frontend: Fetch PC + 4-Word Circular Ring Buffer (0 SSRAM, 0 Write Muxes!)
+    //    - Write side: CE-only into fq_d[fq_tail] & pt[pt_tail] (0 LUTs for all 4 slots!)
+    //    - Read side: Native GW1NR-9C MUX4 for w0_d (32b=64 LUT) & w1_d_lo (16b=32 LUT)
+    //      & pt_head (23b=46 LUT) -> ~145 LUT total vs 405 LUT shift-down / 365+14 SSRAM!
     // =========================================================================
-    localparam int IFQ_DEPTH    = 8;
-    localparam int IFQ_AW       = 3;
-    localparam int IFQ_MAX_PUSH = DUAL_ISSUE ? 4 : 2;
-
     logic [31:0] fetch_pc;
     logic        fetch_inflight;
     logic [31:0] inflight_pc;
+    logic [31:0] fq_pc;
 
-    logic [15:0]          ifq_hw    [0:IFQ_DEPTH-1];
-    logic [15:0]          ifq_even  [0:3] /* synthesis syn_ramstyle = "distributed_ram" */;
-    logic [15:0]          ifq_odd   [0:3] /* synthesis syn_ramstyle = "distributed_ram" */;
-    logic [IFQ_DEPTH-1:0] ifq_fault;
-    logic [IFQ_DEPTH-1:0] ifq_err;
-    logic [IFQ_DEPTH-1:0] ifq_pred;
-    logic [IFQ_DEPTH-1:0] ifq_pred_strong;
-    logic [IFQ_AW-1:0]    ifq_head;
-    logic [IFQ_AW-1:0]    ifq_tail;
-    logic [3:0]           ifq_cnt;
-    logic [31:0]          fq_pc;
+    logic [31:0] fq_d        [0:3];
+    logic [3:0]  fq_hi_only, fq_lo_only, fq_fault, fq_err, fq_pred_lo, fq_pred_hi, fq_pred_str;
+    logic [1:0]  fq_head, fq_tail;
+    logic [2:0]  fq_cnt;
+    logic        w0_hi_only_r;
 
-    // Compact 4-entry Predicted Target FIFO (ONLY instantiated when ENABLE_BTB=1 -> 0 SSRAM when 0!)
-    logic [31:0] pt_head_pc;
+    logic [22:0] pt_mem      [0:3];
     logic [1:0]  pt_head, pt_tail;
-    logic [2:0]  pt_cnt;
 
     logic        bpu_pred_valid, bpu_pred_strong;
     logic [1:0]  bpu_pred_half;
@@ -356,14 +363,9 @@ module zeprv_core #(
     logic [3:0]  irq_cause;
     logic        wfi_wake;
 
-    // Decoupled IFQ room check (for M1, 100% pure FF -> ZERO ic_resp_valid -> ic_req_valid loop!)
-    logic [3:0] ifq_post_push_cnt;
-    assign ifq_post_push_cnt = ifq_cnt + {1'b0, push_hw_cnt};
-    logic ifq_has_room;
-    assign ifq_has_room = DUAL_ISSUE ? (ifq_post_push_cnt <= (IFQ_DEPTH - IFQ_MAX_PUSH))
-                                     : (ifq_cnt <= 4'd4);
+    // Pure-FF backpressure: fq_cnt <= 2 guarantees max 2 + 1(returning) + 1(launched) = 4 <= 4!
     logic can_fetch_req, can_fetch;
-    assign can_fetch_req = !redirect_r && !(ENABLE_BTB && btb_flush_r) && !fence_i_busy && !wfi_sleep && !dbg_halt_req_i && ifq_has_room;
+    assign can_fetch_req = !redirect_r && !(ENABLE_BTB && btb_flush_r) && !fence_i_busy && !wfi_sleep && !dbg_halt_req_i && (fq_cnt <= 3'd2);
     assign ic_req_valid  = can_fetch_req;
     assign ic_req_va     = fetch_pc;
     assign can_fetch     = can_fetch_req && ic_req_ready;
@@ -375,7 +377,7 @@ module zeprv_core #(
                 .rst_n             (rst_n),
                 .flush_all_i       (fence_i_icache_pulse || sfence_vma_pulse),
                 .lookup_en_i       (can_fetch),
-                .lookup_wpc_i      (DUAL_ISSUE ? {1'b0, fetch_pc[31:3]} : fetch_pc[31:2]),
+                .lookup_wpc_i      (fetch_pc[31:2]),
                 .pred_valid_o      (bpu_pred_valid),
                 .pred_strong_o     (bpu_pred_strong),
                 .pred_half_o       (bpu_pred_half),
@@ -388,182 +390,87 @@ module zeprv_core #(
                 .upd_pred_strong_i (bpu_upd_pred_strong),
                 .upd_target_i      (bpu_upd_target)
             );
-            logic [30:0] pred_tgt_q [0:3] /* synthesis syn_ramstyle = "distributed_ram" */;
-            always_ff @(posedge clk) begin
-                if (btb_fire) pred_tgt_q[pt_tail] <= bpu_pred_target;
-            end
-            assign pt_head_pc = {pred_tgt_q[pt_head], 1'b0};
         end else begin : g_no_bpu
             assign bpu_pred_valid  = 1'b0;
             assign bpu_pred_strong = 1'b0;
             assign bpu_pred_half   = 2'd0;
             assign bpu_pred_target = 31'd0;
-            assign pt_head_pc      = 32'd0;
         end
     endgenerate
 
-    // BTB hit validation on returning I-Cache packet
-    logic btb_half_in_range, btb_fire;
-    assign btb_half_in_range = DUAL_ISSUE ? (bpu_pred_half >= inflight_pc[2:1])
-                                          : (bpu_pred_half[0] >= inflight_pc[1]);
-    assign btb_fire          = ENABLE_BTB && ic_resp_valid && fetch_inflight && !redirect_r && !btb_flush_r &&
-                               !ic_resp_fault && !ic_resp_err && bpu_pred_valid && btb_half_in_range &&
-                               (pt_cnt < 3'd4);
+    wire btb_half_in_range = (bpu_pred_half[0] >= inflight_pc[1]);
+    wire m1_push_valid     = ic_resp_valid && fetch_inflight && !redirect_r && !(ENABLE_BTB && btb_flush_r);
+    wire btb_fire          = ENABLE_BTB && m1_push_valid && !ic_resp_fault && !ic_resp_err &&
+                             bpu_pred_valid && btb_half_in_range;
 
-    // Number of halfwords produced by current fetch packet (truncated at BTB predicted branch end!)
-    logic [2:0]  push_hw_cnt;
-    always_comb begin
-        if (!ic_resp_valid || !fetch_inflight || redirect_r || (ENABLE_BTB && btb_flush_r)) begin
-            push_hw_cnt = 3'd0;
-        end else if (ic_resp_fault || ic_resp_err) begin
-            push_hw_cnt = 3'd1;
-        end else if (btb_fire) begin
-            if (DUAL_ISSUE)
-                push_hw_cnt = ({1'b0, bpu_pred_half} - {1'b0, inflight_pc[2:1]}) + 3'd1;
-            else
-                push_hw_cnt = ({2'd0, bpu_pred_half[0]} - {2'd0, inflight_pc[1]}) + 3'd1;
-        end else if (DUAL_ISSUE) begin
-            case (inflight_pc[2:1])
-                2'd0: push_hw_cnt = 3'd4;
-                2'd1: push_hw_cnt = 3'd3;
-                2'd2: push_hw_cnt = 3'd2;
-                2'd3: push_hw_cnt = 3'd1;
-            endcase
-        end else begin
-            push_hw_cnt = inflight_pc[1] ? 3'd1 : 3'd2;
-        end
-    end
-
-    logic [31:0] next_fetch_pc;
-    assign next_fetch_pc = DUAL_ISSUE ? {fetch_pc[31:3] + 29'd1, 3'b000}
-                                      : {fetch_pc[31:2] + 30'd1, 2'b00};
+    wire [31:0] next_fetch_pc = {fetch_pc[31:2] + 30'd1, 2'b00};
 
     // =========================================================================
-    // 2B. IFQ Head Extraction & RVC Decompression -> Registered ID Stage!
-    //     M1 reads Even/Odd RAM16SDP4 SSRAM banks; M2 reads 8-entry FF array.
+    // 2B. Circular Ring Read (gw_mux4) & RVC Decompression -> Registered ID Stage
     // =========================================================================
-    logic [IFQ_AW-1:0] idx0, idx1;
-    assign idx0 = ifq_head;
-    assign idx1 = ifq_head + IFQ_AW'(1);
+    wire [1:0]  fq_head_p1 = fq_head + 2'd1;
+    logic [31:0] w0_d;
+    logic [15:0] w1_d_lo;
+    logic [22:0] pt_head_lo;
+    gw_mux4 #(.W(32)) u_fq_w0_mux  (.sel(fq_head),    .d0(fq_d[0]),       .d1(fq_d[1]),       .d2(fq_d[2]),       .d3(fq_d[3]),       .y(w0_d));
+    gw_mux4 #(.W(16)) u_fq_w1_mux  (.sel(fq_head_p1), .d0(fq_d[0][15:0]), .d1(fq_d[1][15:0]), .d2(fq_d[2][15:0]), .d3(fq_d[3][15:0]), .y(w1_d_lo));
+    gw_mux4 #(.W(23)) u_pt_rd_mux  (.sel(pt_head),    .d0(pt_mem[0]),     .d1(pt_mem[1]),     .d2(pt_mem[2]),     .d3(pt_mem[3]),     .y(pt_head_lo));
 
-    logic [1:0]  even_raddr, odd_raddr;
-    logic [15:0] even_q, odd_q;
-    assign even_raddr = ifq_head[2:1] + {1'b0, ifq_head[0]};
-    assign odd_raddr  = ifq_head[2:1];
-    assign even_q     = ifq_even[even_raddr];
-    assign odd_q      = ifq_odd[odd_raddr];
+    wire        w0_v       = (fq_cnt != 3'd0);
+    wire        w1_v       = (fq_cnt >= 3'd2);
+    wire        w0_hi_only = fq_hi_only[fq_head] || w0_hi_only_r;
+    wire        w0_lo_only = fq_lo_only[fq_head];
+    wire        w1_lo_only = fq_lo_only[fq_head_p1];
 
-    logic [15:0] hw0 /* synthesis syn_keep = 1 */;
-    logic [15:0] hw1 /* synthesis syn_keep = 1 */;
-    assign hw0 = DUAL_ISSUE ? ifq_hw[idx0] : (ifq_head[0] ? odd_q  : even_q);
-    assign hw1 = DUAL_ISSUE ? ifq_hw[idx1] : (ifq_head[0] ? even_q : odd_q);
+    wire [15:0] hw0       = w0_hi_only ? w0_d[31:16] : w0_d[15:0];
+    wire [15:0] hw1       = w0_hi_only ? w1_d_lo     : w0_d[31:16];
+    wire        hw0_fault = fq_fault[fq_head];
+    wire        hw0_err   = fq_err[fq_head];
+    wire        hw1_fault = w0_hi_only ? fq_fault[fq_head_p1] : 1'b0;
+    wire        hw1_err   = w0_hi_only ? fq_err[fq_head_p1]   : 1'b0;
+    wire        hw0_pred  = w0_hi_only ? fq_pred_hi[fq_head]  : fq_pred_lo[fq_head];
+    wire        hw1_pred  = w0_hi_only ? fq_pred_lo[fq_head_p1] : fq_pred_hi[fq_head];
 
-    logic hw0_fault, hw1_fault, hw0_err, hw1_err;
-    assign hw0_fault = ifq_fault[idx0];
-    assign hw1_fault = ifq_fault[idx1];
-    assign hw0_err   = ifq_err[idx0];
-    assign hw1_err   = ifq_err[idx1];
+    wire [32:0] rvc0_dec     = decode_rvc(hw0);
+    wire [31:0] rvc0_inst32  = rvc0_dec[31:0];
+    wire        rvc0_illegal = rvc0_dec[32];
 
-    logic [31:0] rvc0_inst32;
-    logic        rvc0_is_c, rvc0_illegal;
-    zeprv_rvc_dec u_rvc0 (
-        .c_inst  (hw0),
-        .inst32  (rvc0_inst32),
-        .is_rvc  (rvc0_is_c),
-        .illegal (rvc0_illegal)
-    );
+    wire        f0_is_c_fast   = (hw0[1:0] != 2'b11);
+    wire        f0_btb_bogus   = ENABLE_BTB && !hw0_fault && !hw0_err && !f0_is_c_fast && hw0_pred;
+    wire        f0_is_1hw      = hw0_fault || hw0_err || f0_is_c_fast || f0_btb_bogus;
+    wire [1:0]  f0_hw_len      = f0_is_1hw ? 2'd1 : 2'd2;
+    wire        f0_need_w1     = w0_hi_only && !f0_is_1hw;
+    wire        f0_have_hw     = w0_v && (!f0_need_w1 || w1_v);
+    wire        f0_ifault_hi   = !hw0_fault && f0_need_w1 && w1_v && hw1_fault;
+    wire        f0_ierr_hi     = !hw0_err   && f0_need_w1 && w1_v && hw1_err;
+    wire        f0_ifault      = hw0_fault || f0_ifault_hi;
+    wire        f0_ierr        = hw0_err   || f0_ierr_hi;
+    wire        f0_rvc_ill     = f0_is_c_fast && rvc0_illegal && !f0_ifault && !f0_ierr;
+    wire [31:0] f0_inst        = f0_btb_bogus ? 32'h0000_0013 : (f0_is_c_fast ? rvc0_inst32 : {hw1, hw0});
 
-    logic        f0_is_c_fast, f0_have_hw, f0_btb_bogus;
-    logic [1:0]  f0_hw_len;
-    logic [31:0] f0_inst, f0_raw_inst;
-    logic        f0_ifault, f0_ifault_hi, f0_ierr, f0_ierr_hi, f0_rvc_ill;
+    wire        f0_pred_taken  = ENABLE_BTB && (f0_is_1hw ? hw0_pred : hw1_pred);
+    wire        f0_pred_strong = ENABLE_BTB && (f0_need_w1 ? fq_pred_str[fq_head_p1] : fq_pred_str[fq_head]);
+    wire [22:0] f0_pred_target = pt_head_lo;
 
-    assign f0_is_c_fast = (hw0[1:0] != 2'b11);
-    // Catch BTB alias landing on the 1st halfword of a 32-bit instruction -> safe 1-hw recovery to ex0_pc!
-    assign f0_btb_bogus = ENABLE_BTB && !hw0_fault && !hw0_err && !f0_is_c_fast && ifq_pred[idx0];
-    assign f0_hw_len    = (hw0_fault || hw0_err || f0_is_c_fast || f0_btb_bogus) ? 2'd1 : 2'd2;
-    assign f0_have_hw   = (ifq_cnt >= {2'd0, f0_hw_len});
-    assign f0_ifault_hi = !hw0_fault && !f0_is_c_fast && !f0_btb_bogus && (ifq_cnt >= 4'd2) && hw1_fault;
-    assign f0_ierr_hi   = !hw0_err   && !f0_is_c_fast && !f0_btb_bogus && (ifq_cnt >= 4'd2) && hw1_err;
-    assign f0_ifault    = hw0_fault || f0_ifault_hi;
-    assign f0_ierr      = hw0_err   || f0_ierr_hi;
-    assign f0_rvc_ill   = f0_is_c_fast && rvc0_illegal && !f0_ifault && !f0_ierr;
-    assign f0_inst      = f0_btb_bogus ? 32'h0000_0013 : (f0_is_c_fast ? rvc0_inst32 : {hw1, hw0});
-    assign f0_raw_inst  = f0_is_c_fast ? {16'd0, hw0} : {hw1, hw0};
-
-    logic f0_pred_taken, f0_pred_strong;
-    assign f0_pred_taken  = ENABLE_BTB && ((f0_hw_len == 2'd1) ? ifq_pred[idx0] : (ifq_pred[idx0] || ifq_pred[idx1]));
-    assign f0_pred_strong = ENABLE_BTB && ((f0_hw_len == 2'd1) ? ifq_pred_strong[idx0] : (ifq_pred[idx0] ? ifq_pred_strong[idx0] : ifq_pred_strong[idx1]));
-
-    // Optional Slot 1 extraction from IFQ (ONLY when DUAL_ISSUE=1!)
-    logic [1:0]  f1_hw_len;
-    logic        f1_have_hw;
-    logic [31:0] f1_inst, f1_raw_inst;
-    logic        f1_is_rvc, f1_ifault, f1_ifault_hi, f1_ierr, f1_ierr_hi, f1_rvc_ill;
-
-    generate
-        if (DUAL_ISSUE) begin : g_f1_fetch
-            logic [IFQ_AW-1:0] f1_idx0, f1_idx1;
-            logic [15:0]       f1_hw0, f1_hw1;
-            logic [31:0]       rvc1_inst32;
-            logic              rvc1_is_c, rvc1_illegal;
-            logic              f1_is_c_fast;
-
-            assign f1_idx0      = ifq_head + IFQ_AW'(f0_hw_len);
-            assign f1_idx1      = f1_idx0 + IFQ_AW'(1);
-            assign f1_hw0       = ifq_hw[f1_idx0];
-            assign f1_hw1       = ifq_hw[f1_idx1];
-            assign f1_is_c_fast = (f1_hw0[1:0] != 2'b11);
-
-            zeprv_rvc_dec u_rvc1 (
-                .c_inst  (f1_hw0),
-                .inst32  (rvc1_inst32),
-                .is_rvc  (rvc1_is_c),
-                .illegal (rvc1_illegal)
-            );
-
-            logic f1_pred_any;
-            assign f1_pred_any  = ENABLE_BTB && ((f1_hw_len == 2'd1) ? ifq_pred[f1_idx0] : (ifq_pred[f1_idx0] || ifq_pred[f1_idx1]));
-            assign f1_is_rvc    = f1_is_c_fast;
-            assign f1_hw_len    = (ifq_fault[f1_idx0] || ifq_err[f1_idx0] || f1_is_c_fast) ? 2'd1 : 2'd2;
-            assign f1_have_hw   = !f0_ifault && !f0_ierr && !f0_pred_taken && !f1_pred_any && (ifq_cnt >= ({2'd0, f0_hw_len} + {2'd0, f1_hw_len}));
-            assign f1_ifault_hi = !ifq_fault[f1_idx0] && !f1_is_c_fast && ifq_fault[f1_idx1];
-            assign f1_ierr_hi   = !ifq_err[f1_idx0]   && !f1_is_c_fast && ifq_err[f1_idx1];
-            assign f1_ifault    = ifq_fault[f1_idx0] || f1_ifault_hi;
-            assign f1_ierr      = ifq_err[f1_idx0]   || f1_ierr_hi;
-            assign f1_rvc_ill   = f1_is_c_fast && rvc1_illegal && !f1_ifault && !f1_ierr;
-            assign f1_inst      = f1_is_c_fast ? rvc1_inst32 : {f1_hw1, f1_hw0};
-            assign f1_raw_inst  = f1_is_c_fast ? {16'd0, f1_hw0} : {f1_hw1, f1_hw0};
-        end else begin : g_no_f1_fetch
-            assign f1_is_rvc    = 1'b0;
-            assign f1_hw_len    = 2'd0;
-            assign f1_have_hw   = 1'b0;
-            assign f1_ifault    = 1'b0;
-            assign f1_ifault_hi = 1'b0;
-            assign f1_ierr      = 1'b0;
-            assign f1_ierr_hi   = 1'b0;
-            assign f1_rvc_ill   = 1'b0;
-            assign f1_inst      = 32'd0;
-            assign f1_raw_inst  = 32'd0;
-        end
-    endgenerate
+    wire f1_is_rvc = 1'b0, f1_have_hw = 1'b0, f1_ifault = 1'b0, f1_ifault_hi = 1'b0;
+    wire f1_ierr = 1'b0, f1_ierr_hi = 1'b0, f1_rvc_ill = 1'b0;
+    wire [31:0] f1_inst = 32'd0, f1_raw_inst = 32'd0;
 
     // Registered ID Stage Buffers (breaks 25-level IFQ->RVC->RV32Dec->IFQ_CNT path into two ~7-level stages!)
     logic        id0_valid, id0_is_rvc, id0_ifault, id0_ifault_hi, id0_ierr, id0_ierr_hi, id0_rvc_ill;
-    logic [31:0] id0_pc, id0_inst, id0_raw_inst;
+    logic [31:0] id0_pc, id0_inst;
     logic        id0_pred_taken, id0_pred_strong, id0_btb_bogus;
-    logic [31:0] id0_pred_target;
+    logic [22:0] id0_pred_target;
 
     logic        id1_valid, id1_is_rvc, id1_ifault, id1_ifault_hi, id1_ierr, id1_ierr_hi, id1_rvc_ill;
     logic [31:0] id1_pc, id1_inst, id1_raw_inst;
 
     // Aliases for ID / Issue Stage (reads purely from registered id0/id1 FFs!)
     logic        s0_have_hw, s0_is_rvc, s0_ifault, s0_ifault_hi, s0_ierr, s0_ierr_hi, s0_rvc_ill;
-    logic [31:0] s0_pc, s0_inst, s0_raw_inst;
+    logic [31:0] s0_pc, s0_inst;
     assign s0_have_hw   = id0_valid;
     assign s0_pc        = id0_pc;
     assign s0_inst      = id0_inst;
-    assign s0_raw_inst  = id0_raw_inst;
     assign s0_is_rvc    = id0_is_rvc;
     assign s0_ifault    = id0_ifault;
     assign s0_ifault_hi = id0_ifault_hi;
@@ -630,7 +537,7 @@ module zeprv_core #(
             case (op)
                 OP_LUI: begin
                     d.imm         = {ins[31:12], 12'd0};
-                    d.alu_op      = ALU_PASS;
+                    d.alu_op      = ALU_ADD; // rs1=x0 -> 0 + imm == imm!
                     d.use_imm     = 1'b1;
                     d.rd_we       = 1'b1;
                     d.rs1         = 5'd0;
@@ -791,16 +698,16 @@ module zeprv_core #(
     // =========================================================================
     // EX Stage (Pipe 0 + Optional Pipe 1)
     logic        ex0_valid;
-    logic [31:0] ex0_pc, ex0_raw_inst;
+    logic [31:0] ex0_pc;
+    logic [11:0] ex0_csr_addr; // Also holds ex0_amo_op = [11:7] -> replaces 32-FF ex0_raw_inst (-90 LUT4)!
     logic        ex0_is_rvc;
     logic [2:0]  ex0_f3;
     logic        ex0_csr_we;
     dec_t        ex0_dec;
-    wire [4:0]   ex0_amo_op   = ex0_raw_inst[31:27]; // AMO is never compressed
-    wire [11:0]  ex0_csr_addr = ex0_raw_inst[31:20]; // CSR is never compressed
+    wire [4:0]   ex0_amo_op = ex0_csr_addr[11:7]; // AMO funct5 == inst[31:27] == csr_addr[11:7]!
     logic        ex0_ifault, ex0_ifault_hi, ex0_ierr, ex0_ierr_hi;
     logic        ex0_pred_taken, ex0_pred_strong, ex0_btb_bogus;
-    logic [31:0] ex0_pred_target;
+    logic [22:0] ex0_pred_target;
 
     logic        ex1_valid;
     logic [31:0] ex1_pc;
@@ -815,7 +722,7 @@ module zeprv_core #(
     logic        mem0_is_load, mem0_is_store, mem0_is_amo, mem0_amo_is_lr;
     logic        mem0_load_misalign, mem0_store_misalign;
     logic [2:0]  mem0_f3;
-    logic [1:0]  mem0_addr_lo;
+    logic [1:0]  mem0_addr_lo, mem0_wb_sel;
     logic [31:0] mem0_pc, mem0_va;
 
     logic        mem1_valid;
@@ -849,6 +756,8 @@ module zeprv_core #(
     assign s0_rs2_eff  = s0_uses_rs2 ? s0_rs2_raw : 5'd0;
 
     logic [31:0] rf_r1_p0, rf_r2_p0, rf_r1_p1, rf_r2_p1;
+    logic [31:0] rf_q1_ram, rf_q2_ram, rf_byp1_data, rf_byp2_data;
+    logic        rf_byp1_en, rf_byp2_en;
     logic        stall_id, stall_ex, stall_mem;
 
     zeprv_rf #(.DUAL_ISSUE(DUAL_ISSUE)) u_rf (
@@ -859,6 +768,12 @@ module zeprv_core #(
         .rs2_p0_i   (s0_rs2_raw),
         .rdata1_p0_o(rf_r1_p0),
         .rdata2_p0_o(rf_r2_p0),
+        .q1_ram_o   (rf_q1_ram),
+        .q2_ram_o   (rf_q2_ram),
+        .byp1_en_o  (rf_byp1_en),
+        .byp2_en_o  (rf_byp2_en),
+        .byp1_data_o(rf_byp1_data),
+        .byp2_data_o(rf_byp2_data),
         .rs1_p1_i   (s1_inst[19:15]),
         .rs2_p1_i   (s1_inst[24:20]),
         .rdata1_p1_o(rf_r1_p1),
@@ -886,12 +801,6 @@ module zeprv_core #(
     assign load_use_s0 = ex0_is_load_like && ex0_dec.rd_we && (ex0_dec.rd != 5'd0) &&
                          ((s0_rs1_eff == ex0_dec.rd) || (s0_rs2_eff == ex0_dec.rd));
 
-    // Also stall if MEM0 has an in-flight load/amo whose rd is needed by ID (waiting for WB!)
-    logic mem_load_use_s0;
-    assign mem_load_use_s0 = mem0_valid && (mem0_is_load || mem0_is_amo) && !dc_resp_valid &&
-                             mem0_rd_we && (mem0_rd != 5'd0) &&
-                             ((s0_rs1_eff == mem0_rd) || (s0_rs2_eff == mem0_rd));
-
     // Serialize CSR / AMO / FENCE.I / SFENCE.VMA / MRET / SRET / WFI so architectural state & shared ALU0 are clean
     logic s0_is_serial;
     assign s0_is_serial = dec0.is_csr || dec0.is_amo || dec0.is_fence_i || dec0.is_sfence ||
@@ -901,10 +810,10 @@ module zeprv_core #(
     logic pipe_busy_for_serial;
     assign pipe_busy_for_serial = s0_is_serial && (ex0_eff_valid || mem0_valid || wb0_valid || wb1_valid);
 
-    // Slot 0 can issue?
+    // Slot 0 can issue? (mem0 load-use stall is already enforced by stall_mem -> stall_ex!)
     logic s0_can_issue;
     assign s0_can_issue = s0_have_hw && !redirect_r && !fence_i_busy && !wfi_sleep &&
-                          !dbg_halt_req_i && !load_use_s0 && !mem_load_use_s0 && !pipe_busy_for_serial;
+                          !dbg_halt_req_i && !load_use_s0 && !pipe_busy_for_serial;
 
     // Slot 1 Dual-Issue Scoreboard (only when DUAL_ISSUE=1)
     logic s1_raw_s0, s1_waw_s0, s1_load_use;
@@ -936,6 +845,7 @@ module zeprv_core #(
     } fwd_sel_t;
 
     fwd_sel_t ex0_fwd1_r, ex0_fwd2_r, ex1_fwd1_r, ex1_fwd2_r;
+    logic     ex0_fwd1_ram_r, ex0_fwd2_ram_r; // Pre-decoded (fwd==FWD_RF && !use_pc/imm) -> 1 LUT3 for alu0_a/b_from_ram!
 
     function automatic logic [31:0] pick_fwd(
         input fwd_sel_t    sel,
@@ -955,86 +865,104 @@ module zeprv_core #(
         endcase
     endfunction
 
-    // Zero 5-bit register comparators in EX -> clean 4:1 mux for M1 (64 LUT4 each instead of 97!)
-    logic [31:0] ex0_rs1_v /* synthesis syn_keep = 1 */;
-    logic [31:0] ex0_rs2_v /* synthesis syn_keep = 1 */;
-    logic [31:0] ex1_rs1_v, ex1_rs2_v;
-    generate
-        if (DUAL_ISSUE) begin : g_fwd_m2
-            assign ex0_rs1_v = pick_fwd(ex0_fwd1_r, rf_r1_p0, mem0_alu_res, mem1_res, wb0_wdata, wb1_wdata);
-            assign ex0_rs2_v = pick_fwd(ex0_fwd2_r, rf_r2_p0, mem0_alu_res, mem1_res, wb0_wdata, wb1_wdata);
-            assign ex1_rs1_v = pick_fwd(ex1_fwd1_r, rf_r1_p1, mem0_alu_res, mem1_res, wb0_wdata, wb1_wdata);
-            assign ex1_rs2_v = pick_fwd(ex1_fwd2_r, rf_r2_p1, mem0_alu_res, mem1_res, wb0_wdata, wb1_wdata);
-        end else begin : g_fwd_m1
-            always_comb begin
-                case (ex0_fwd1_r[1:0])
-                    2'd0:    ex0_rs1_v = 32'd0;
-                    2'd2:    ex0_rs1_v = mem0_alu_res;
-                    2'd3:    ex0_rs1_v = wb0_wdata;
-                    default: ex0_rs1_v = rf_r1_p0;
-                endcase
-                case (ex0_fwd2_r[1:0])
-                    2'd0:    ex0_rs2_v = 32'd0;
-                    2'd2:    ex0_rs2_v = mem0_alu_res;
-                    2'd3:    ex0_rs2_v = wb0_wdata;
-                    default: ex0_rs2_v = rf_r2_p0;
-                endcase
-            end
-            assign ex1_rs1_v = 32'd0;
-            assign ex1_rs2_v = 32'd0;
-        end
-    endgenerate
+    // Unified Late-Arrival BSRAM + Native MUX4 Operand Muxes (2 LUT levels instead of 4, -96 LUT & -4.5 ns!)
+    // Invariant: use_pc (AUIPC) => rs1=x0 (ex0_fwd1_r==0); use_imm (LUI/AUIPC/OP_IMM) => rs2=x0 (ex0_fwd2_r==0)!
+    wire [1:0] alu0_sel1 = dc_amo_calc_en ? 2'd0 : ex0_fwd1_r[1:0];
+    wire [1:0] alu0_sel2 = dc_amo_calc_en ? 2'd0 : ex0_fwd2_r[1:0];
+    wire [31:0] alu0_a_d0 = dc_amo_calc_en ? dc_amo_old : (ex0_dec.use_pc  ? ex0_pc      : 32'd0);
+    wire [31:0] alu0_b_d0 = dc_amo_calc_en ? dc_amo_src : (ex0_dec.use_imm ? ex0_dec.imm : 32'd0);
+    wire [31:0] ex1_rs1_v = 32'd0, ex1_rs2_v = 32'd0;
 
-    // Pipe 0 Shared ALU + Branch Compare + Link PC + D-Cache AMO RMW (ONE unified alu0_res!)
-    logic [31:0] alu0_a, alu0_b;
-    logic [31:0] alu0_res /* synthesis syn_keep = 1 */;
+    // Pipe 0 Shared ALU + Branch Compare + D-Cache AMO RMW (late-arrival rf_q*_ram -> 1 LUT3 to ALU!)
+    logic [31:0] alu0_a, alu0_b, alu0_res;
     logic        alu0_is_sub, alu0_lt_u, alu0_lt_s;
     logic [32:0] alu0_sum_ext;
-    logic        ex0_is_shift, ex0_use_md, ex0_use_link;
+    logic        ex0_is_shift, ex0_use_md;
 
-    alu_op_t alu0_op_eff;
+    alu_op_t alu0_op_eff, amo_alu_op;
     always_comb begin
-        if (dc_amo_calc_en) begin
-            case (dc_amo_op)
-                AMO_ADD:  alu0_op_eff = ALU_ADD;
-                AMO_XOR:  alu0_op_eff = ALU_XOR;
-                AMO_AND:  alu0_op_eff = ALU_AND;
-                AMO_OR:   alu0_op_eff = ALU_OR;
-                default:  alu0_op_eff = ALU_PASS; // SWAP
-            endcase
-        end else if (ex0_use_link) begin
-            alu0_op_eff = ALU_ADD;
-        end else begin
-            alu0_op_eff = ex0_dec.alu_op;
-        end
+        if (dc_amo_op[4]) amo_alu_op = ALU_SUB;
+        else case (dc_amo_op[3:0])
+            4'b0000: amo_alu_op = ALU_ADD;
+            4'b0100: amo_alu_op = ALU_XOR;
+            4'b1100: amo_alu_op = ALU_AND;
+            4'b1000: amo_alu_op = ALU_OR;
+            default: amo_alu_op = ALU_PASS;
+        endcase
     end
 
-    assign ex0_use_link  = !ENABLE_BTB && (ex0_dec.is_jal || ex0_dec.is_jalr || ex0_dec.is_sfence || ex0_dec.is_fence_i || ex0_dec.is_csr);
-    assign alu0_a        = dc_amo_calc_en ? dc_amo_old : ((ex0_dec.use_pc || ex0_use_link) ? ex0_pc : ex0_rs1_v);
-    assign alu0_b        = dc_amo_calc_en ? dc_amo_src : (ex0_use_link ? (ex0_is_rvc ? 32'd2 : 32'd4) : (ex0_dec.use_imm ? ex0_dec.imm : ex0_rs2_v));
-    assign alu0_is_sub   = dc_amo_calc_en ? dc_amo_op[4] : (!ex0_use_link && ((ex0_dec.alu_op == ALU_SUB) || (ex0_dec.alu_op == ALU_SLT) || (ex0_dec.alu_op == ALU_SLTU)));
-    assign alu0_sum_ext  = {1'b0, alu0_a} + {1'b0, alu0_is_sub ? ~alu0_b : alu0_b} + {32'd0, alu0_is_sub};
-    assign alu0_lt_u     = ~alu0_sum_ext[32];
-    assign alu0_lt_s     = (alu0_a[31] != alu0_b[31]) ? alu0_a[31] : alu0_sum_ext[31];
-    assign ex0_is_shift  = (ex0_dec.alu_op == ALU_SLL) || (ex0_dec.alu_op == ALU_SRL) || (ex0_dec.alu_op == ALU_SRA);
-    assign ex0_use_md    = ex0_dec.is_muldiv || ex0_is_shift;
+    wire        alu0_a_from_ram = !dc_amo_calc_en && ex0_fwd1_ram_r && !rf_byp1_en;
+    wire        alu0_b_from_ram = !dc_amo_calc_en && ex0_fwd2_ram_r && !rf_byp2_en;
+    logic [31:0] alu0_a_nonram, alu0_b_nonram;
+    gw_mux4_split #(.W(32)) u_alu0_a_nonram (
+        .sel_top(alu0_sel1[1]), .sel_lo(alu0_sel1[0]), .sel_hi(ex0_fwd1_r[0]),
+        .d0(alu0_a_d0), .d1(rf_byp1_data), .d2(mem0_alu_res), .d3(wb0_wdata), .y(alu0_a_nonram)
+    );
+    gw_mux4_split #(.W(32)) u_alu0_b_nonram (
+        .sel_top(alu0_sel2[1]), .sel_lo(alu0_sel2[0]), .sel_hi(ex0_fwd2_r[0]),
+        .d0(alu0_b_d0), .d1(rf_byp2_data), .d2(mem0_alu_res), .d3(wb0_wdata), .y(alu0_b_nonram)
+    );
+    assign alu0_op_eff  = dc_amo_calc_en ? amo_alu_op : ex0_dec.alu_op;
+    gw_mux2_fast #(.W(32)) u_alu0_a_mux (.sel(alu0_a_from_ram), .d0(alu0_a_nonram), .d1(rf_q1_ram), .y(alu0_a));
+    gw_mux2_fast #(.W(32)) u_alu0_b_mux (.sel(alu0_b_from_ram), .d0(alu0_b_nonram), .d1(rf_q2_ram), .y(alu0_b));
+    assign alu0_is_sub  = (dc_amo_calc_en && dc_amo_op[4]) ||
+                          (!dc_amo_calc_en && ((ex0_dec.alu_op == ALU_SUB) || (ex0_dec.alu_op == ALU_SLT) || (ex0_dec.alu_op == ALU_SLTU)));
+    assign alu0_sum_ext = alu0_is_sub ? ({1'b0, alu0_a} - {1'b0, alu0_b}) : ({1'b0, alu0_a} + {1'b0, alu0_b});
+    assign alu0_lt_u    = alu0_sum_ext[32];
+    assign alu0_lt_s    = (alu0_a[31] != alu0_b[31]) ? alu0_a[31] : alu0_sum_ext[31];
+    assign ex0_is_shift = (ex0_dec.alu_op == ALU_SLL) || (ex0_dec.alu_op == ALU_SRL) || (ex0_dec.alu_op == ALU_SRA);
+    assign ex0_use_md   = ex0_dec.is_muldiv;
 
-    // MIN/MAX/MINU/MAXU reuse alu0_lt_s/u; ADD/XOR/AND/OR/SWAP reuse alu0_res directly!
-    wire amo_cmp    = dc_amo_op[3] ? alu0_lt_u : alu0_lt_s;
-    wire amo_pick_a = dc_amo_op[2] ? ~amo_cmp : amo_cmp;
-    assign dc_amo_res = dc_amo_op[4] ? (amo_pick_a ? alu0_a : alu0_b) : alu0_res;
+    // 1-Cycle Unified Behavioral 36x36 DSP Barrel Shifter (0 bitrev32, 0 s16 mux, 0 fmask!)
+    // SLL: P[31:0] = rs1 * (1 << shamt); SRL/SRA: P[63:32] = ext(rs1) * (1 << (32 - shamt))
+    wire        sh_left    = (ex0_dec.alu_op == ALU_SLL);
+    wire        sh_arith   = (ex0_dec.alu_op == ALU_SRA);
+    wire [5:0]  sh_amt_eff = sh_left ? {1'b0, alu0_b[4:0]} : (6'd32 - {1'b0, alu0_b[4:0]});
+    wire [35:0] sh_pow2    = 36'd1 << sh_amt_eff;
+    wire signed [35:0] sh_a = {{4{sh_arith & alu0_a[31]}}, alu0_a};
+    wire signed [35:0] sh_b = sh_pow2;
+    (* syn_multstyle = "dsp" *) logic signed [71:0] sh_prod;
+    assign sh_prod         = sh_a * sh_b;
+    wire [31:0] dsp_sh_res = sh_left ? sh_prod[31:0] : sh_prod[63:32];
 
+    // AMO never uses barrel shifter or SLT -> bypass dsp_sh_res completely (severs 8.5 ns DSP->u_dcache false path!)
+    wire        amo_lt       = dc_amo_op[3] ? alu0_lt_u : alu0_lt_s;
+    wire        amo_pick_old = dc_amo_op[2] ? !amo_lt : amo_lt;
+    wire [31:0] amo_alu_res  = (dc_amo_op[3:0] == 4'b0000) ? alu0_sum_ext[31:0] : alu0_logic_res;
+    assign dc_amo_res        = dc_amo_op[4] ? (amo_pick_old ? dc_amo_old : dc_amo_src) : amo_alu_res;
+
+    // 1-LUT4-per-bit Logic Unit + Late-Arrival DSP Shifter Mux (1 LUT3 after dsp_sh_res -> -6.6 ns!)
+    logic [1:0]  alu0_lop, alu0_grp;
+    logic [31:0] alu0_logic_res;
     always_comb begin
+        alu0_lop = 2'd0;
+        alu0_grp = 2'd0;
         case (alu0_op_eff)
-            ALU_ADD,
-            ALU_SUB:  alu0_res = alu0_sum_ext[31:0];
-            ALU_SLT:  alu0_res = {31'd0, alu0_lt_s};
-            ALU_SLTU: alu0_res = {31'd0, alu0_lt_u};
-            ALU_XOR:  alu0_res = alu0_a ^ alu0_b;
-            ALU_OR:   alu0_res = alu0_a | alu0_b;
-            ALU_AND:  alu0_res = alu0_a & alu0_b;
-            ALU_PASS: alu0_res = alu0_b;
-            default:  alu0_res = 32'd0;
+            ALU_ADD, ALU_SUB:   alu0_grp = 2'd0;
+            ALU_XOR:            begin alu0_grp = 2'd1; alu0_lop = 2'd0; end
+            ALU_OR:             begin alu0_grp = 2'd1; alu0_lop = 2'd1; end
+            ALU_AND:            begin alu0_grp = 2'd1; alu0_lop = 2'd2; end
+            ALU_PASS:           begin alu0_grp = 2'd1; alu0_lop = 2'd3; end
+            ALU_SLL, ALU_SRL,
+            ALU_SRA:            alu0_grp = 2'd2;
+            default:            alu0_grp = 2'd3; // SLT / SLTU
+        endcase
+    end
+    always_comb begin
+        case (alu0_lop)
+            2'd0:    alu0_logic_res = alu0_a ^ alu0_b;
+            2'd1:    alu0_logic_res = alu0_a | alu0_b;
+            2'd2:    alu0_logic_res = alu0_a & alu0_b;
+            default: alu0_logic_res = alu0_b;
+        endcase
+    end
+    wire alu0_slt_bit = (alu0_op_eff == ALU_SLT) ? alu0_lt_s : alu0_lt_u;
+    always_comb begin
+        case (alu0_grp)
+            2'd0:    alu0_res = alu0_sum_ext[31:0];
+            2'd1:    alu0_res = alu0_logic_res;
+            2'd2:    alu0_res = dsp_sh_res;
+            default: alu0_res = {31'd0, alu0_slt_bit};
         endcase
     end
 
@@ -1043,43 +971,41 @@ module zeprv_core #(
     assign alu1_b   = ex1_dec.use_imm ? ex1_dec.imm : ex1_rs2_v;
     assign alu1_res = DUAL_ISSUE ? exec_alu(ex1_dec.alu_op, alu1_a, alu1_b) : 32'd0;
 
-    // Pipe 0 Branch / Jump Resolver (reuses alu0_lt_s/alu0_lt_u + parallel br_eq!)
+    // Pipe 0 Branch / Jump Resolver: 1-LUT4 exact branch compare after alu0_sum_ext[32]!
+    // Mathematical identity: (a <s b) == (a <u b) ^ (a[31] ^ b[31]) -> pre-computed MSB parity!
     logic br_eq, br_cond;
-    assign br_eq = (ex0_rs1_v == ex0_rs2_v);
-    always_comb begin
-        case (ex0_f3)
-            3'b000:  br_cond =  br_eq;
-            3'b001:  br_cond = ~br_eq;
-            3'b100:  br_cond =  alu0_lt_s;
-            3'b101:  br_cond = ~alu0_lt_s;
-            3'b110:  br_cond =  alu0_lt_u;
-            3'b111:  br_cond = ~alu0_lt_u;
-            default: br_cond = 1'b0;
-        endcase
-    end
+    assign br_eq = (alu0_a == alu0_b);
+    wire br_lt_pol   = ex0_f3[0] ^ (!ex0_f3[1] && (alu0_a[31] ^ alu0_b[31]));
+    wire br_lt_taken = alu0_sum_ext[32] ^ br_lt_pol;
+    wire br_eq_taken = ex0_f3[0] ^ br_eq;
+    assign br_cond   = ex0_f3[2] ? br_lt_taken : br_eq_taken;
 
-    // Shared EX Address Adder (reused by Branch, JAL, JALR, Load, Store -> eliminates 2x 32-bit adders!)
+    // Shared EX Address Adder (reuses alu0_a directly -> deletes 195+ duplicate LUTs!)
     logic [31:0] ex0_addr_base, ex0_addr_sum;
-    assign ex0_addr_base = (ex0_dec.is_branch || ex0_dec.is_jal) ? ex0_pc : ex0_rs1_v;
+    assign ex0_addr_base = (ex0_dec.is_branch || ex0_dec.is_jal) ? ex0_pc : alu0_a;
     assign ex0_addr_sum  = ex0_addr_base + ex0_dec.imm;
 
-    logic [31:0] ex0_link_pc;
-    logic [31:0] br_target, jalr_target, ex0_actual_target;
+    // ONE shared 30-bit adder computes ex0_pc+2, ex0_pc+4, & link PC
+    wire [29:0]  ex0_pc_hi_p1 = ex0_pc[31:2] + 30'd1;
+    logic [31:0] ex0_pc_p2, ex0_link_pc;
+    logic [31:0] br_target, jalr_target, ex0_actual_target, ex0_pred_target_full;
     logic        ex0_take_br, ex0_mispred_t, ex0_mispred_nt;
-    assign ex0_link_pc       = ENABLE_BTB ? (ex0_pc + (ex0_is_rvc ? 32'd2 : 32'd4)) : alu0_sum_ext[31:0];
-    assign br_target         = ex0_addr_sum;
-    assign jalr_target       = ex0_addr_sum & 32'hFFFF_FFFE;
-    assign ex0_actual_target = ex0_dec.is_jalr ? jalr_target : br_target;
-    assign ex0_take_br       = ex0_eff_valid && !ex0_ifault && !ex0_ierr && !ex0_dec.illegal &&
-                               ((ex0_dec.is_branch && br_cond) || ex0_dec.is_jal || ex0_dec.is_jalr);
-    assign ex0_mispred_t     = ex0_take_br && (!ENABLE_BTB || !ex0_pred_taken || (ex0_actual_target != ex0_pred_target));
+    assign ex0_pc_p2            = ex0_pc[1] ? {ex0_pc_hi_p1, 2'b00} : {ex0_pc[31:2], 2'b10};
+    assign ex0_link_pc          = ex0_is_rvc ? ex0_pc_p2 : {ex0_pc_hi_p1, ex0_pc[1:0]};
+    assign br_target            = ex0_addr_sum;
+    assign jalr_target          = ex0_addr_sum & 32'hFFFF_FFFE;
+    assign ex0_actual_target    = ex0_dec.is_jalr ? jalr_target : br_target;
+    assign ex0_pred_target_full = {ex0_pc[31:24], ex0_pred_target, 1'b0};
+    assign ex0_take_br          = ex0_eff_valid && !ex0_ifault && !ex0_ierr && !ex0_dec.illegal &&
+                                  ((ex0_dec.is_branch && br_cond) || ex0_dec.is_jal || ex0_dec.is_jalr);
+    assign ex0_mispred_t        = ex0_take_br && (!ENABLE_BTB || !ex0_pred_taken || (ex0_actual_target != ex0_pred_target_full));
     assign ex0_mispred_nt    = ENABLE_BTB && ex0_eff_valid && !ex0_ifault && !ex0_ierr && !ex0_dec.illegal &&
                                ex0_pred_taken && !ex0_take_br &&
                                !(ex0_use_md && !md_done) && !(ex0_dec.is_csr && !csr_done);
 
-    // BPU Update in EX
+    // BPU Update in EX (shares ex0_pc_p2 -> saves 31-bit adder!)
     logic [31:0] bpu_upd_end_pc;
-    assign bpu_upd_end_pc      = (ex0_is_rvc || ex0_btb_bogus) ? ex0_pc : (ex0_pc + 32'd2);
+    assign bpu_upd_end_pc      = (ex0_is_rvc || ex0_btb_bogus) ? ex0_pc : ex0_pc_p2;
     assign bpu_upd_valid       = ENABLE_BTB && ex0_eff_valid && !stall_ex && !mem0_trap_fire && !ex0_trap_fire &&
                                  !ex0_ifault && !ex0_ierr && !ex0_dec.illegal &&
                                  (ex0_dec.is_branch || ex0_dec.is_jal || ex0_dec.is_jalr || ex0_pred_taken);
@@ -1096,18 +1022,17 @@ module zeprv_core #(
     logic [31:0] mem0_trap_tval;
     logic        ex0_trap_fire;
 
-    // Shared Iterative Execution Unit (RV32M MulDiv + 4-bit/cycle Shifter!)
+    // Shared Iterative Execution Unit (RV32M MulDiv) — gate md_start on !mem0_wait_dc (FF) to sever u_dcache->u_muldiv!
     logic        md_start, md_ready, md_done, md_busy;
     logic [31:0] md_res;
-    assign md_start = ex0_eff_valid && ex0_use_md && !md_busy && !stall_mem && !ex0_trap_fire;
+    assign md_start = ex0_eff_valid && ex0_use_md && !md_busy && !mem0_wait_dc && ex0_sys_ready && !ex0_trap_fire;
 
     zeprv_muldiv u_muldiv (
         .clk        (clk),
         .rst_n      (rst_n),
         .valid_i    (md_start),
         .flush_i    (mem0_trap_fire),
-        .is_shift_i (ex0_is_shift),
-        .op_i       (ex0_is_shift ? {1'b0, (ex0_dec.alu_op == ALU_SRA), (ex0_dec.alu_op == ALU_SLL)} : ex0_f3),
+        .op_i       (ex0_f3),
         .a_i        (alu0_a),
         .b_i        (alu0_b),
         .ready_o    (md_ready),
@@ -1123,25 +1048,12 @@ module zeprv_core #(
 
     // Effective LSU Address & Fast 2-bit Misalignment Checks (AMO sets imm=0 -> shares ex0_addr_sum directly!)
     wire [31:0] ex0_lsu_addr = ex0_addr_sum;
-    wire [1:0]  ex0_lsu_lo   = ex0_rs1_v[1:0] + ex0_dec.imm[1:0];
+    wire [1:0]  ex0_lsu_lo   = alu0_a[1:0] + ex0_dec.imm[1:0];
 
-    logic ex0_load_misalign, ex0_store_misalign;
-    always_comb begin
-        ex0_load_misalign  = 1'b0;
-        ex0_store_misalign = 1'b0;
-        if (ex0_dec.is_load) begin
-            if ((ex0_f3[1:0] == 2'b01) && ex0_lsu_lo[0])          ex0_load_misalign = 1'b1;
-            if ((ex0_f3[1:0] == 2'b10) && (ex0_lsu_lo != 2'b00))  ex0_load_misalign = 1'b1;
-        end
-        if (ex0_dec.is_store) begin
-            if ((ex0_f3[1:0] == 2'b01) && ex0_lsu_lo[0])          ex0_store_misalign = 1'b1;
-            if ((ex0_f3[1:0] == 2'b10) && (ex0_lsu_lo != 2'b00))  ex0_store_misalign = 1'b1;
-        end
-        if (ex0_dec.is_amo && (ex0_lsu_lo != 2'b00)) begin
-            if (ex0_amo_op == AMO_LR) ex0_load_misalign  = 1'b1;
-            else                      ex0_store_misalign = 1'b1;
-        end
-    end
+    wire ex0_ls_bad         = (ex0_f3[1:0] == 2'b01 && ex0_lsu_lo[0]) || (ex0_f3[1:0] == 2'b10 && ex0_lsu_lo != 2'b00);
+    wire ex0_amo_bad        = ex0_dec.is_amo && (ex0_lsu_lo != 2'b00);
+    wire ex0_load_misalign  = (ex0_dec.is_load  && ex0_ls_bad) || (ex0_amo_bad && (ex0_amo_op == AMO_LR));
+    wire ex0_store_misalign = (ex0_dec.is_store && ex0_ls_bad) || (ex0_amo_bad && (ex0_amo_op != AMO_LR));
 
     // CSR Unit (2-cycle registered read-modify-write)
     logic        csr_en, csr_done, csr_illegal;
@@ -1153,7 +1065,7 @@ module zeprv_core #(
     logic        mret_fire, sret_fire;
 
     assign csr_en    = ex0_eff_valid && ex0_dec.is_csr && !ex0_ifault && !ex0_ierr;
-    assign csr_wdata = ex0_f3[2] ? ex0_dec.imm : ex0_rs1_v;
+    assign csr_wdata = ex0_f3[2] ? ex0_dec.imm : alu0_a;
 
     // Privilege traps on MRET/SRET/SFENCE.VMA/WFI
     logic ex0_priv_illegal;
@@ -1163,11 +1075,11 @@ module zeprv_core #(
         (ex0_dec.is_sfence && ((priv == PRIV_U) || (priv == PRIV_S && m_tvm))) ||
         (ex0_dec.is_wfi    && (priv != PRIV_M) && m_tw);
 
-    // MEM-stage memory fault / access error / misaligned trap (100% FF-driven -> ZERO RF->trap_cause path!)
+    // MEM-stage memory fault / access error / misaligned trap (100% pure FF -> ZERO u_dcache combo loop!)
     assign mem0_trap_fire = mem0_valid && (
                                 mem0_load_misalign || mem0_store_misalign ||
                                 ((mem0_is_load || mem0_is_store || mem0_is_amo) &&
-                                 dc_resp_valid && (dc_resp_fault || dc_resp_err))
+                                 (dc_resp_fault || dc_resp_err))
                             );
     always_comb begin
         if (mem0_load_misalign)
@@ -1185,55 +1097,69 @@ module zeprv_core #(
     logic        ex0_irq_raw, ex0_sync_trap_raw;
     logic        ex0_irq_take;
     logic [3:0]  ex0_sync_cause;
-    logic [31:0] ex0_sync_tval;
+    logic        ex0_tval_is_pc;
     logic        ex0_trap_raw;
 
-    assign ex0_irq_raw  = irq_pending && ex0_eff_valid && !md_busy;
-    assign ex0_irq_take = ex0_irq_raw && !stall_mem && !mem0_trap_fire;
+    // Gate async IRQ on !mem0_valid so ALL EX0 traps/mret/sret/CSR are 100% independent of dc_resp_valid (-11.1 ns!)
+    wire ex0_sys_ready = !dc_ptw_busy && !fence_i_busy && !mem0_trap_fire;
+    assign ex0_irq_raw  = irq_pending && ex0_eff_valid && !md_busy && !mem0_valid;
+    assign ex0_irq_take = ex0_irq_raw && ex0_sys_ready;
 
-    // Cross-page fault on 2nd halfword only happens when ex0_pc[11:0] == 0xFFE -> 20-bit page increment!
-    wire [31:0] ex0_next_page_pc = {ex0_pc[31:12] + 20'd1, 12'h000};
+    // Cross-page fault on 2nd halfword only happens when ex0_pc[11:0] == 0xFFE -> ex0_pc + 2 == next page!
+    wire        ex0_fault_hi_any = (ex0_ifault && ex0_ifault_hi) || (!ex0_ifault && ex0_ierr && ex0_ierr_hi);
 
     always_comb begin
         ex0_sync_trap_raw = 1'b0;
         ex0_sync_cause    = 4'd0;
-        ex0_sync_tval     = 32'd0;
+        ex0_tval_is_pc    = 1'b0;
         if (ex0_eff_valid) begin
             if (ex0_ifault) begin
                 ex0_sync_trap_raw = 1'b1;
                 ex0_sync_cause    = EXC_INST_PAGE_FLT;
-                ex0_sync_tval     = ex0_ifault_hi ? ex0_next_page_pc : ex0_pc;
+                ex0_tval_is_pc    = 1'b1;
             end else if (ex0_ierr) begin
                 ex0_sync_trap_raw = 1'b1;
                 ex0_sync_cause    = EXC_INST_ACCESS;
-                ex0_sync_tval     = ex0_ierr_hi ? ex0_next_page_pc : ex0_pc;
+                ex0_tval_is_pc    = 1'b1;
             end else if (ex0_dec.illegal || ex0_priv_illegal || (csr_en && csr_illegal)) begin
                 ex0_sync_trap_raw = 1'b1;
                 ex0_sync_cause    = EXC_ILLEGAL_INST;
-                ex0_sync_tval     = ex0_raw_inst;
             end else if (ex0_dec.is_ebreak) begin
                 ex0_sync_trap_raw = 1'b1;
                 ex0_sync_cause    = EXC_BREAKPOINT;
-                ex0_sync_tval     = ex0_pc;
+                ex0_tval_is_pc    = 1'b1;
             end else if (ex0_dec.is_ecall) begin
                 ex0_sync_trap_raw = 1'b1;
                 ex0_sync_cause    = (priv == PRIV_M) ? EXC_ECALL_M :
                                     (priv == PRIV_S) ? EXC_ECALL_S : EXC_ECALL_U;
-                ex0_sync_tval     = 32'd0;
             end
         end
     end
 
+    logic ex0_mret_raw, ex0_sret_raw;
+    assign ex0_mret_raw  = ex0_eff_valid && ex0_dec.is_mret && !ex0_priv_illegal && !ex0_irq_raw;
+    assign ex0_sret_raw  = ex0_eff_valid && ex0_dec.is_sret && !ex0_priv_illegal && !ex0_irq_raw;
     assign ex0_trap_raw  = ex0_irq_raw || ex0_sync_trap_raw;
-    assign ex0_trap_fire = ex0_trap_raw && !stall_mem && !mem0_trap_fire;
-    assign mret_fire     = ex0_eff_valid && ex0_dec.is_mret && !ex0_priv_illegal && !stall_mem && !mem0_trap_fire && !ex0_irq_raw;
-    assign sret_fire     = ex0_eff_valid && ex0_dec.is_sret && !ex0_priv_illegal && !stall_mem && !mem0_trap_fire && !ex0_irq_raw;
+    assign ex0_trap_fire = ex0_trap_raw && ex0_sys_ready;
+    assign mret_fire     = ex0_mret_raw && ex0_sys_ready;
+    assign sret_fire     = ex0_sret_raw && ex0_sys_ready;
 
     assign trap_en     = mem0_trap_fire || ex0_trap_fire;
     assign trap_is_irq = !mem0_trap_fire && ex0_irq_raw;
     assign trap_cause  = mem0_trap_fire ? mem0_trap_cause : (ex0_irq_raw ? irq_cause : ex0_sync_cause);
     assign trap_pc     = mem0_trap_fire ? mem0_pc         : ex0_pc;
-    assign trap_tval   = mem0_trap_fire ? mem0_trap_tval  : (ex0_irq_raw ? 32'd0 : ex0_sync_tval);
+
+    // Behavioral trap_tval mux (folds d0=0 cleanly without wasting 32 LUT3!)
+    wire [1:0] tval_sel = mem0_trap_fire ? 2'd3 :
+                          ((!ex0_irq_raw && ex0_tval_is_pc) ? (ex0_fault_hi_any ? 2'd2 : 2'd1) : 2'd0);
+    always_comb begin
+        case (tval_sel)
+            2'd1:    trap_tval = ex0_pc;
+            2'd2:    trap_tval = ex0_pc_p2;
+            2'd3:    trap_tval = mem0_va;
+            default: trap_tval = 32'd0;
+        endcase
+    end
     assign dc_lr_clear = trap_en || mret_fire || sret_fire;
 
     // Retire count (at WB / MEM commit; suppress minstret self-increment on CSR write to minstret/h)
@@ -1246,7 +1172,8 @@ module zeprv_core #(
         .clk           (clk),
         .rst_n         (rst_n),
         .csr_en_i      (csr_en),
-        .csr_commit_i  (!stall_mem && !mem0_trap_fire && !ex0_irq_raw),
+        // CSR instructions are serialized by s0_is_serial (mem0_valid==0 guaranteed!) -> zero dc_resp_valid path!
+        .csr_commit_i  (!dc_ptw_busy && !fence_i_busy && !mem0_trap_fire && !ex0_irq_raw),
         .csr_addr_i    (ex0_csr_addr),
         .csr_op_i      (ex0_f3),
         .csr_wdata_i   (csr_wdata),
@@ -1255,12 +1182,15 @@ module zeprv_core #(
         .csr_rdata_o   (csr_rdata),
         .csr_illegal_o (csr_illegal),
         .trap_en_i     (trap_en),
+        .trap_rd_sel_i (mem0_trap_fire || ex0_trap_raw),
         .trap_is_irq_i (trap_is_irq),
         .trap_cause_i  (trap_cause),
         .trap_pc_i     (trap_pc),
         .trap_tval_i   (trap_tval),
         .mret_en_i     (mret_fire),
         .sret_en_i     (sret_fire),
+        .mret_rd_sel_i (ex0_mret_raw),
+        .sret_rd_sel_i (ex0_sret_raw),
         .trap_vector_o (trap_vector),
         .epc_o         (epc_target),
         .irq_m_soft_i  (irq_m_soft_i),
@@ -1283,12 +1213,12 @@ module zeprv_core #(
         .mstatus_tw_o  (m_tw)
     );
 
-    // SFENCE.VMA & FENCE.I control (SATP write also flushes pipeline + 1-entry TLBs for clean Sv32 switch!)
+    // SFENCE.VMA & FENCE.I control: serialized by s0_is_serial (mem0_valid==0 guaranteed) -> use ex0_sys_ready (severs dcache->core->dcache loop!)
     logic ex0_satp_wr_raw;
     assign ex0_satp_wr_raw    = csr_en && csr_done && ex0_csr_we && !csr_illegal && !ex0_irq_raw && (ex0_csr_addr == CSR_SATP);
-    assign sfence_vma_pulse   = (ex0_eff_valid && ex0_dec.is_sfence && !ex0_priv_illegal && !stall_mem && !mem0_trap_fire && !ex0_irq_take) ||
-                                (ex0_satp_wr_raw && !stall_mem && !mem0_trap_fire);
-    assign fence_i_dcache_req = ex0_eff_valid && ex0_dec.is_fence_i && !stall_mem && !mem0_trap_fire && !ex0_irq_take && !fence_i_busy;
+    assign sfence_vma_pulse   = (ex0_eff_valid && ex0_dec.is_sfence && !ex0_priv_illegal && ex0_sys_ready && !ex0_irq_take) ||
+                                (ex0_satp_wr_raw && ex0_sys_ready);
+    assign fence_i_dcache_req = ex0_eff_valid && ex0_dec.is_fence_i && ex0_sys_ready && !ex0_irq_take;
     assign fence_i_icache_pulse = fence_i_dcache_done;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -1317,54 +1247,55 @@ module zeprv_core #(
     assign ex0_lsu_fire = ex0_eff_valid && (ex0_dec.is_load || ex0_dec.is_store || ex0_dec.is_amo) &&
                           !ex0_lsu_misalign && !ex0_trap_fire && !mem0_trap_fire && !stall_mem;
 
-    // Drive D-Cache from EX -> MEM boundary
-    assign dc_req_valid  = ex0_lsu_fire;
+    // Drive D-Cache from EX -> MEM boundary (no !stall_mem -> severs u_dcache->core->u_dcache->u_mmu loop!)
+    assign dc_req_valid  = ex0_eff_valid && (ex0_dec.is_load || ex0_dec.is_store || ex0_dec.is_amo) &&
+                           !ex0_lsu_misalign && !ex0_trap_raw && !mem0_trap_fire;
     assign dc_req_we     = ex0_dec.is_store;
     assign dc_req_is_amo = ex0_dec.is_amo;
     assign dc_req_amo_op = ex0_amo_op;
     assign dc_req_va     = ex0_lsu_addr;
 
     always_comb begin
-        dc_req_wdata = ex0_rs2_v;
+        dc_req_wdata = alu0_b;
         dc_req_wstrb = 4'b1111;
         if (ex0_dec.is_store) begin
             case (ex0_f3[1:0])
                 2'b00: begin // SB
-                    dc_req_wdata = {4{ex0_rs2_v[7:0]}};
+                    dc_req_wdata = {4{alu0_b[7:0]}};
                     dc_req_wstrb = 4'b0001 << ex0_lsu_addr[1:0];
                 end
                 2'b01: begin // SH
-                    dc_req_wdata = {2{ex0_rs2_v[15:0]}};
+                    dc_req_wdata = {2{alu0_b[15:0]}};
                     dc_req_wstrb = ex0_lsu_addr[1] ? 4'b1100 : 4'b0011;
                 end
                 default: begin // SW
-                    dc_req_wdata = ex0_rs2_v;
+                    dc_req_wdata = alu0_b;
                     dc_req_wstrb = 4'b1111;
                 end
             endcase
         end
     end
 
-    // Load data sign/zero extraction (MEM stage)
-    logic [31:0] wb0_load_formatted;
+    // Unified MEM -> WB data mux using native GW1NR-9C MUX4 (1 LUT3 + 1 MUX2_LUT5 -> -4.8 ns & -14 LUT!)
     logic [7:0]  ld_byte;
     logic [15:0] ld_half;
-    assign ld_byte = dc_resp_rdata >> {mem0_addr_lo, 3'b000};
+    gw_mux4 #(.W(8)) u_ld_byte_mux (
+        .sel(mem0_addr_lo),
+        .d0(dc_resp_rdata[7:0]), .d1(dc_resp_rdata[15:8]), .d2(dc_resp_rdata[23:16]), .d3(dc_resp_rdata[31:24]),
+        .y(ld_byte)
+    );
     assign ld_half = mem0_addr_lo[1] ? dc_resp_rdata[31:16] : dc_resp_rdata[15:0];
-    always_comb begin
-        if (mem0_is_amo) begin
-            wb0_load_formatted = dc_resp_rdata;
-        end else begin
-            case (mem0_f3)
-                3'b000:  wb0_load_formatted = {{24{ld_byte[7]}}, ld_byte}; // LB
-                3'b001:  wb0_load_formatted = {{16{ld_half[15]}}, ld_half}; // LH
-                3'b010:  wb0_load_formatted = dc_resp_rdata;                // LW
-                3'b100:  wb0_load_formatted = {24'd0, ld_byte};             // LBU
-                3'b101:  wb0_load_formatted = {16'd0, ld_half};             // LHU
-                default: wb0_load_formatted = dc_resp_rdata;
-            endcase
-        end
-    end
+    wire ld_b_sgn = !mem0_f3[2] && ld_byte[7];
+    wire ld_h_sgn = !mem0_f3[2] && ld_half[15];
+    logic [31:0] wb0_wdata_nxt;
+    gw_mux4 #(.W(32)) u_wb0_wdata_mux (
+        .sel(mem0_wb_sel),
+        .d0(mem0_alu_res),
+        .d1({{24{ld_b_sgn}}, ld_byte}),
+        .d2({{16{ld_h_sgn}}, ld_half}),
+        .d3(dc_resp_rdata),
+        .y(wb0_wdata_nxt)
+    );
 
     // Pipeline Stalls & Redirects (1-bit FF mem0_wait_dc cuts 3 ns off stall_mem!)
     assign stall_mem = (mem0_wait_dc && !dc_resp_valid) || dc_ptw_busy || fence_i_busy;
@@ -1376,38 +1307,36 @@ module zeprv_core #(
     // Next-cycle Redirect: EX target computed in PARALLEL with D-Cache; final 2:1 mux selects MEM trap!
     logic        ex0_redir_raw;
     logic [31:0] ex0_redir_pc;
-    logic        ex0_mret_raw, ex0_sret_raw, ex0_sfence_raw, ex0_fence_i_raw;
-    assign ex0_mret_raw    = ex0_eff_valid && ex0_dec.is_mret   && !ex0_priv_illegal && !ex0_irq_raw;
-    assign ex0_sret_raw    = ex0_eff_valid && ex0_dec.is_sret   && !ex0_priv_illegal && !ex0_irq_raw;
+    logic        ex0_sfence_raw, ex0_fence_i_raw;
     assign ex0_sfence_raw  = ex0_eff_valid && ex0_dec.is_sfence && !ex0_priv_illegal && !ex0_irq_raw;
     assign ex0_fence_i_raw = ex0_eff_valid && ex0_dec.is_fence_i && !ex0_irq_raw && !fence_i_busy;
 
+    // Unified Redirect PC Mux (trap_en covers BOTH mem0_trap_fire & ex0_trap_fire -> saves 32-bit mux!)
+    wire ex0_use_link_redir = ex0_sfence_raw || ex0_fence_i_raw || ex0_satp_wr_raw || ex0_mispred_nt;
     always_comb begin
         ex0_redir_raw     = 1'b0;
-        // Default to branch/jump target directly from FF ex0_dec.is_jalr -> ZERO br_cond fanout to 32-bit redirect_pc_r!
-        ex0_redir_pc      = ex0_actual_target;
         perf_br_mispred_o = 1'b0;
-        if (ex0_trap_raw) begin
+        if (ex0_trap_raw || ex0_mret_raw || ex0_sret_raw || ex0_sfence_raw || ex0_fence_i_raw || ex0_satp_wr_raw) begin
             ex0_redir_raw = 1'b1;
-            ex0_redir_pc  = trap_vector;
-        end else if (ex0_mret_raw || ex0_sret_raw) begin
-            ex0_redir_raw = 1'b1;
-            ex0_redir_pc  = epc_target;
-        end else if (ex0_sfence_raw || ex0_fence_i_raw || ex0_satp_wr_raw) begin
-            ex0_redir_raw = 1'b1;
-            ex0_redir_pc  = ex0_link_pc;
-        end else if (ex0_mispred_nt) begin
-            ex0_redir_raw     = 1'b1;
-            ex0_redir_pc      = ex0_btb_bogus ? ex0_pc : ex0_link_pc;
-            perf_br_mispred_o = !stall_mem && !mem0_trap_fire;
-        end else if (ex0_mispred_t) begin
+        end else if (ex0_mispred_nt || ex0_mispred_t) begin
             ex0_redir_raw     = 1'b1;
             perf_br_mispred_o = !stall_mem && !mem0_trap_fire;
         end
     end
 
+    // Ultra-fast split-select GW1NR-9C MUX4 for next_redirect_pc!
+    // redir_take_br is ONE single LUT4 after alu0_sum_ext[32] and drives ONLY u_lo (fanout 32)!
     assign next_redirect_valid = mem0_trap_fire || (!stall_mem && ex0_redir_raw);
-    assign next_redirect_pc    = mem0_trap_fire ? trap_vector : ex0_redir_pc;
+    wire redir_is_csr_jump = mem0_trap_fire || ex0_trap_raw || ex0_mret_raw || ex0_sret_raw;
+    wire redir_sel_hi      = redir_is_csr_jump || ex0_btb_bogus;
+    wire br_is_lt          = ex0_dec.is_branch && ex0_f3[2];
+    wire br_nonlt_tk       = ex0_dec.is_jal || ex0_dec.is_jalr || (ex0_dec.is_branch && !ex0_f3[2] && br_eq_taken);
+    (* syn_keep = 1 *) wire redir_take_br = br_is_lt ? (alu0_sum_ext[32] ^ br_lt_pol) : br_nonlt_tk;
+    gw_mux4_split #(.W(32)) u_redir_pc_mux (
+        .sel_top(redir_sel_hi), .sel_lo(redir_take_br), .sel_hi(redir_is_csr_jump),
+        .d0(ex0_link_pc), .d1(ex0_actual_target), .d2(ex0_pc), .d3(trap_vector),
+        .y(next_redirect_pc)
+    );
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1420,83 +1349,30 @@ module zeprv_core #(
     end
 
     // =========================================================================
-    // 9. Sequential Pipeline Advance (IF/IFQ -> ID -> EX -> MEM -> WB)
+    // 9. Sequential Pipeline Advance (4-Word Circular Ring -> ID -> EX -> MEM -> WB)
     // =========================================================================
     logic id_consume_all, id_shift_1to0;
-    assign id_consume_all = !id0_valid || (!stall_ex && s0_can_issue && (!id1_valid || s1_can_issue));
-    assign id_shift_1to0  = DUAL_ISSUE && id0_valid && id1_valid && !stall_ex && s0_can_issue && !s1_can_issue;
+    assign id_consume_all = !id0_valid || (!stall_ex && s0_can_issue);
+    assign id_shift_1to0  = 1'b0;
 
-    logic [2:0] pop_hw_cnt;
-    assign pop_hw_cnt = (id_consume_all && f0_have_hw)
-                        ? ({1'b0, f0_hw_len} + ((DUAL_ISSUE && f1_have_hw) ? {1'b0, f1_hw_len} : 3'd0))
-                        : 3'd0;
+    // Pre-compute pop_words & fq_cnt_pop/nopop IN PARALLEL with stall_mem -> -7.1 ns off fq_cnt!
+    wire f0_pop = !redirect_r && id_consume_all && f0_have_hw;
+    wire [1:0] pop_words_raw = (!w0_hi_only && f0_is_1hw && !w0_lo_only) ? 2'd0 :
+                               ((w0_hi_only && !f0_is_1hw && w1_lo_only) ? 2'd2 : 2'd1);
+    wire [2:0] fq_cnt_nopop  = fq_cnt + {2'd0, m1_push_valid};
+    wire [2:0] fq_cnt_pop    = (fq_cnt - {1'b0, pop_words_raw}) + {2'd0, m1_push_valid};
+    wire [1:0] fq_head_pop   = fq_head + pop_words_raw;
+    wire set_hi_only = f0_pop && ((!w0_hi_only && f0_is_1hw && !w0_lo_only) ||
+                                  (w0_hi_only && !f0_is_1hw && !w1_lo_only));
+    wire pt_pop      = ENABLE_BTB && f0_pop && f0_pred_taken;
 
-    // Pre-align incoming I-Cache response (16-bit 2-to-1 mux for M1; 64-bit 4-to-1 for M2)
-    logic [15:0] aligned_hw [0:IFQ_MAX_PUSH-1];
-    generate
-        if (DUAL_ISSUE) begin : g_align64
-            always_comb begin
-                case (inflight_pc[2:1])
-                    2'd0: begin
-                        aligned_hw[0] = ic_resp_data[15:0];
-                        aligned_hw[1] = ic_resp_data[31:16];
-                        aligned_hw[2] = ic_resp_data[47:32];
-                        aligned_hw[3] = ic_resp_data[63:48];
-                    end
-                    2'd1: begin
-                        aligned_hw[0] = ic_resp_data[31:16];
-                        aligned_hw[1] = ic_resp_data[47:32];
-                        aligned_hw[2] = ic_resp_data[63:48];
-                        aligned_hw[3] = 16'd0;
-                    end
-                    2'd2: begin
-                        aligned_hw[0] = ic_resp_data[47:32];
-                        aligned_hw[1] = ic_resp_data[63:48];
-                        aligned_hw[2] = 16'd0;
-                        aligned_hw[3] = 16'd0;
-                    end
-                    default: begin
-                        aligned_hw[0] = ic_resp_data[63:48];
-                        aligned_hw[1] = 16'd0;
-                        aligned_hw[2] = 16'd0;
-                        aligned_hw[3] = 16'd0;
-                    end
-                endcase
-            end
-        end else begin : g_align32
-            assign aligned_hw[0] = inflight_pc[1] ? ic_resp_data[31:16] : ic_resp_data[15:0];
-            assign aligned_hw[1] = ic_resp_data[31:16];
-        end
-    endgenerate
+    wire [31:0] fq_pc_next_m1 = {fq_pc[31:1] + {29'd0, f0_hw_len}, 1'b0};
 
-    // Dedicated Even/Odd RAM16SDP4 SSRAM write block for M1 (no async reset -> pure SSRAM!)
-    logic        even_we, odd_we;
-    logic [1:0]  even_waddr, odd_waddr;
-    logic [15:0] even_wdata, odd_wdata, w0_hw, w1_hw;
-    assign w0_hw      = aligned_hw[0];
-    assign w1_hw      = aligned_hw[1];
-    assign even_we    = !DUAL_ISSUE && !redirect_r && (ifq_tail[0] ? (push_hw_cnt == 3'd2) : (push_hw_cnt != 3'd0));
-    assign odd_we     = !DUAL_ISSUE && !redirect_r && (ifq_tail[0] ? (push_hw_cnt != 3'd0) : (push_hw_cnt == 3'd2));
-    assign even_waddr = ifq_tail[0] ? (ifq_tail[2:1] + 2'd1) : ifq_tail[2:1];
-    assign odd_waddr  = ifq_tail[2:1];
-    assign even_wdata = ifq_tail[0] ? w1_hw : w0_hw;
-    assign odd_wdata  = ifq_tail[0] ? w0_hw : w1_hw;
-
+    // CE-only circular writes -> 0 write mux LUTs on all 4x32b fq_d & 4x23b pt_mem slots!
     always_ff @(posedge clk) begin
-        if (even_we) ifq_even[even_waddr] <= even_wdata;
-        if (odd_we)  ifq_odd[odd_waddr]   <= odd_wdata;
+        if (m1_push_valid) fq_d[fq_tail]   <= ic_resp_data[31:0];
+        if (btb_fire)      pt_mem[pt_tail] <= bpu_pred_target[23:1];
     end
-
-    logic pt_pop;
-    assign pt_pop = ENABLE_BTB && !redirect_r && id_consume_all && f0_have_hw && f0_pred_taken;
-
-    // Pre-computed 31-bit FQ PC adder for M1 (depends ONLY on FF fq_pc & f0_hw_len -> ZERO stall_id/s0_can_issue delay!)
-    logic [31:0] fq_pc_next_m1, fq_pc_p2, fq_pc_p4, fq_pc_p6, fq_pc_p8;
-    assign fq_pc_next_m1 = {fq_pc[31:1] + {29'd0, f0_hw_len}, 1'b0};
-    assign fq_pc_p2 = DUAL_ISSUE ? (fq_pc + 32'd2) : 32'd0;
-    assign fq_pc_p4 = DUAL_ISSUE ? (fq_pc + 32'd4) : 32'd0;
-    assign fq_pc_p6 = DUAL_ISSUE ? (fq_pc + 32'd6) : 32'd0;
-    assign fq_pc_p8 = DUAL_ISSUE ? (fq_pc + 32'd8) : 32'd0;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1504,44 +1380,45 @@ module zeprv_core #(
             fetch_inflight <= 1'b0;
             inflight_pc    <= RESET_PC;
             btb_flush_r    <= 1'b0;
-            btb_redir_pc_r <= RESET_PC;
+            btb_redir_lo_r <= 23'd0;
             fq_pc          <= RESET_PC;
-            ifq_head       <= '0;
-            ifq_tail       <= '0;
-            ifq_cnt        <= 4'd0;
-            ifq_fault      <= '0;
-            ifq_err        <= '0;
-            ifq_pred       <= '0;
-            ifq_pred_strong<= '0;
+            fq_head        <= 2'd0;
+            fq_tail        <= 2'd0;
+            fq_cnt         <= 3'd0;
+            w0_hi_only_r   <= 1'b0;
+            fq_hi_only     <= 4'd0;
+            fq_lo_only     <= 4'd0;
+            fq_fault       <= 4'd0;
+            fq_err         <= 4'd0;
+            fq_pred_lo     <= 4'd0;
+            fq_pred_hi     <= 4'd0;
+            fq_pred_str    <= 4'd0;
             pt_head        <= 2'd0;
             pt_tail        <= 2'd0;
-            pt_cnt         <= 3'd0;
-            for (int k = 0; k < IFQ_DEPTH; k++) ifq_hw[k] <= 16'd0;
 
-            id0_valid     <= 1'b0; id0_pc <= RESET_PC; id0_inst <= 32'd0; id0_raw_inst <= 32'd0;
-            id0_is_rvc    <= 1'b0; id0_ifault <= 1'b0; id0_ifault_hi <= 1'b0;
-            id0_ierr      <= 1'b0; id0_ierr_hi <= 1'b0; id0_rvc_ill <= 1'b0;
-            id0_pred_taken <= 1'b0; id0_pred_strong <= 1'b0; id0_btb_bogus <= 1'b0; id0_pred_target <= 32'd0;
-            id1_valid     <= 1'b0; id1_pc <= RESET_PC; id1_inst <= 32'd0; id1_raw_inst <= 32'd0;
-            id1_is_rvc    <= 1'b0; id1_ifault <= 1'b0; id1_ifault_hi <= 1'b0;
-            id1_ierr      <= 1'b0; id1_ierr_hi <= 1'b0; id1_rvc_ill <= 1'b0;
+            id0_valid      <= 1'b0; id0_pc <= RESET_PC; id0_inst <= 32'd0;
+            id0_is_rvc     <= 1'b0; id0_ifault <= 1'b0; id0_ifault_hi <= 1'b0;
+            id0_ierr       <= 1'b0; id0_ierr_hi <= 1'b0; id0_rvc_ill <= 1'b0;
+            id0_pred_taken <= 1'b0; id0_pred_strong <= 1'b0; id0_btb_bogus <= 1'b0; id0_pred_target <= 23'd0;
+            id1_valid      <= 1'b0; id1_pc <= RESET_PC; id1_inst <= 32'd0; id1_raw_inst <= 32'd0;
+            id1_is_rvc     <= 1'b0; id1_ifault <= 1'b0; id1_ifault_hi <= 1'b0;
+            id1_ierr       <= 1'b0; id1_ierr_hi <= 1'b0; id1_rvc_ill <= 1'b0;
         end else if (redirect_r) begin
             fetch_pc       <= redirect_pc_r;
             fetch_inflight <= 1'b0;
             btb_flush_r    <= 1'b0;
             fq_pc          <= redirect_pc_r;
-            ifq_head       <= '0;
-            ifq_tail       <= '0;
-            ifq_cnt        <= 4'd0;
-            ifq_pred       <= '0;
+            fq_head        <= 2'd0;
+            fq_tail        <= 2'd0;
+            fq_cnt         <= 3'd0;
+            w0_hi_only_r   <= 1'b0;
             pt_head        <= 2'd0;
             pt_tail        <= 2'd0;
-            pt_cnt         <= 3'd0;
             id0_valid      <= 1'b0;
             id1_valid      <= 1'b0;
         end else begin
             if (ENABLE_BTB && btb_flush_r) begin
-                fetch_pc       <= btb_redir_pc_r;
+                fetch_pc       <= {inflight_pc[31:24], btb_redir_lo_r, 1'b0};
                 fetch_inflight <= 1'b0;
                 btb_flush_r    <= 1'b0;
             end else begin
@@ -1554,94 +1431,39 @@ module zeprv_core #(
                 end
                 if (btb_fire) begin
                     btb_flush_r    <= 1'b1;
-                    btb_redir_pc_r <= {bpu_pred_target, 1'b0};
+                    btb_redir_lo_r <= bpu_pred_target[23:1];
                 end
+            end
+
+            if (m1_push_valid) begin
+                fq_hi_only[fq_tail]  <= !ic_resp_fault && !ic_resp_err && inflight_pc[1];
+                fq_lo_only[fq_tail]  <= ic_resp_fault || ic_resp_err || (btb_fire && !bpu_pred_half[0]);
+                fq_fault[fq_tail]    <= ic_resp_fault;
+                fq_err[fq_tail]      <= ic_resp_err;
+                fq_pred_lo[fq_tail]  <= btb_fire && !bpu_pred_half[0];
+                fq_pred_hi[fq_tail]  <= btb_fire &&  bpu_pred_half[0];
+                fq_pred_str[fq_tail] <= bpu_pred_strong;
+                fq_tail              <= fq_tail + 2'd1;
             end
 
             if (ENABLE_BTB) begin
                 if (btb_fire) pt_tail <= pt_tail + 2'd1;
                 if (pt_pop)   pt_head <= pt_head + 2'd1;
-                pt_cnt <= pt_cnt + {2'd0, btb_fire} - {2'd0, pt_pop};
             end
 
-            if (DUAL_ISSUE) begin
-                if (push_hw_cnt != 3'd0) begin
-                    for (int s = 0; s < IFQ_DEPTH; s++) begin
-                        logic [IFQ_AW-1:0] off;
-                        off = IFQ_AW'(s) - ifq_tail;
-                        if ({1'b0, off} < push_hw_cnt) begin
-                            if (ic_resp_fault || ic_resp_err) begin
-                                ifq_hw[s]          <= 16'd0;
-                                ifq_fault[s]       <= ic_resp_fault;
-                                ifq_err[s]         <= ic_resp_err;
-                                ifq_pred[s]        <= 1'b0;
-                                ifq_pred_strong[s] <= 1'b0;
-                            end else begin
-                                ifq_hw[s]          <= aligned_hw[off[1:0]];
-                                ifq_fault[s]       <= 1'b0;
-                                ifq_err[s]         <= 1'b0;
-                                ifq_pred[s]        <= btb_fire && ({1'b0, off} == (push_hw_cnt - 3'd1));
-                                ifq_pred_strong[s] <= bpu_pred_strong;
-                            end
-                        end
-                    end
-                end
-            end else begin
-                // M1 fault/err/pred flags only (data lives in 8x RAM16SDP4 SSRAM!)
-                if (push_hw_cnt != 3'd0) begin
-                    ifq_fault[ifq_tail]       <= ic_resp_fault;
-                    ifq_err[ifq_tail]         <= ic_resp_err;
-                    ifq_pred[ifq_tail]        <= btb_fire && (push_hw_cnt == 3'd1);
-                    ifq_pred_strong[ifq_tail] <= bpu_pred_strong;
-                    if (push_hw_cnt == 3'd2) begin
-                        ifq_fault[ifq_tail + 3'd1]       <= 1'b0;
-                        ifq_err[ifq_tail + 3'd1]         <= 1'b0;
-                        ifq_pred[ifq_tail + 3'd1]        <= btb_fire;
-                        ifq_pred_strong[ifq_tail + 3'd1] <= bpu_pred_strong;
-                    end
-                end
+            if (f0_pop) begin
+                fq_head      <= fq_head_pop;
+                w0_hi_only_r <= set_hi_only;
+                fq_pc        <= f0_pred_taken ? {fq_pc[31:24], f0_pred_target, 1'b0} : fq_pc_next_m1;
             end
 
-            if (pt_pop) begin
-                fq_pc <= pt_head_pc;
-            end else if (DUAL_ISSUE) begin
-                case (pop_hw_cnt)
-                    3'd1: fq_pc <= fq_pc_p2;
-                    3'd2: fq_pc <= fq_pc_p4;
-                    3'd3: fq_pc <= fq_pc_p6;
-                    3'd4: fq_pc <= fq_pc_p8;
-                    default: ;
-                endcase
-            end else if (id_consume_all && f0_have_hw) begin
-                fq_pc <= fq_pc_next_m1;
-            end
+            // Single 2:1 mux selects pre-computed fq_cnt_pop vs fq_cnt_nopop (1 LUT after stall_mem!)
+            fq_cnt <= f0_pop ? fq_cnt_pop : fq_cnt_nopop;
 
-            ifq_tail <= ifq_tail + IFQ_AW'(push_hw_cnt);
-            ifq_head <= ifq_head + IFQ_AW'(pop_hw_cnt);
-            ifq_cnt  <= ifq_cnt + {1'b0, push_hw_cnt} - {1'b0, pop_hw_cnt};
-
-            // Latch IFQ -> ID stage registers
-            if (id_shift_1to0) begin
-                id0_valid       <= 1'b1;
-                id0_pc          <= id1_pc;
-                id0_inst        <= id1_inst;
-                id0_raw_inst    <= id1_raw_inst;
-                id0_is_rvc      <= id1_is_rvc;
-                id0_ifault      <= id1_ifault;
-                id0_ifault_hi   <= id1_ifault_hi;
-                id0_ierr        <= id1_ierr;
-                id0_ierr_hi     <= id1_ierr_hi;
-                id0_rvc_ill     <= id1_rvc_ill;
-                id0_pred_taken  <= 1'b0;
-                id0_pred_strong <= 1'b0;
-                id0_btb_bogus   <= 1'b0;
-                id0_pred_target <= 32'd0;
-                id1_valid       <= 1'b0;
-            end else if (id_consume_all) begin
+            if (id_consume_all) begin
                 id0_valid       <= f0_have_hw;
                 id0_pc          <= fq_pc;
                 id0_inst        <= f0_inst;
-                id0_raw_inst    <= f0_raw_inst;
                 id0_is_rvc      <= f0_is_c_fast;
                 id0_ifault      <= f0_ifault;
                 id0_ifault_hi   <= f0_ifault_hi;
@@ -1651,22 +1473,8 @@ module zeprv_core #(
                 id0_pred_taken  <= f0_have_hw && f0_pred_taken;
                 id0_pred_strong <= f0_pred_strong;
                 id0_btb_bogus   <= f0_have_hw && f0_btb_bogus;
-                id0_pred_target <= pt_head_pc;
-
-                if (DUAL_ISSUE) begin
-                    id1_valid     <= f0_have_hw && f1_have_hw;
-                    id1_pc        <= f0_is_c_fast ? fq_pc_p2 : fq_pc_p4;
-                    id1_inst      <= f1_inst;
-                    id1_raw_inst  <= f1_raw_inst;
-                    id1_is_rvc    <= f1_is_rvc;
-                    id1_ifault    <= f1_ifault;
-                    id1_ifault_hi <= f1_ifault_hi;
-                    id1_ierr      <= f1_ierr;
-                    id1_ierr_hi   <= f1_ierr_hi;
-                    id1_rvc_ill   <= f1_rvc_ill;
-                end else begin
-                    id1_valid <= 1'b0;
-                end
+                id0_pred_target <= f0_pred_target;
+                id1_valid       <= 1'b0;
             end
         end
     end
@@ -1711,12 +1519,19 @@ module zeprv_core #(
         end
     endfunction
 
+    wire fwd_sel_t id0_nxt_fwd1  = calc_fwd_sel(s0_rs1_eff, ex0_will_wb, ex0_dec.rd, ex1_will_wb, ex1_dec.rd,
+                                                mem0_will_wb, mem0_rd, mem1_will_wb, mem1_rd);
+    wire fwd_sel_t id0_nxt_fwd2  = calc_fwd_sel(s0_rs2_eff, ex0_will_wb, ex0_dec.rd, ex1_will_wb, ex1_dec.rd,
+                                                mem0_will_wb, mem0_rd, mem1_will_wb, mem1_rd);
+    wire fwd_sel_t ex0_aged_fwd1 = age_fwd_sel(ex0_fwd1_r, stall_mem);
+    wire fwd_sel_t ex0_aged_fwd2 = age_fwd_sel(ex0_fwd2_r, stall_mem);
+
     // ID -> EX Register
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ex0_valid     <= 1'b0;
             ex0_pc        <= 32'd0;
-            ex0_raw_inst  <= 32'd0;
+            ex0_csr_addr  <= 12'd0;
             ex0_is_rvc    <= 1'b0;
             ex0_f3        <= 3'd0;
             ex0_csr_we    <= 1'b0;
@@ -1728,9 +1543,11 @@ module zeprv_core #(
             ex0_pred_taken  <= 1'b0;
             ex0_pred_strong <= 1'b0;
             ex0_btb_bogus   <= 1'b0;
-            ex0_pred_target <= 32'd0;
+            ex0_pred_target <= 23'd0;
             ex0_fwd1_r      <= FWD_ZERO;
-            ex0_fwd2_r    <= FWD_ZERO;
+            ex0_fwd2_r      <= FWD_ZERO;
+            ex0_fwd1_ram_r  <= 1'b0;
+            ex0_fwd2_ram_r  <= 1'b0;
             ex1_valid     <= 1'b0;
             ex1_pc        <= 32'd0;
             ex1_dec       <= '0;
@@ -1743,7 +1560,7 @@ module zeprv_core #(
             if (s0_can_issue) begin
                 ex0_valid     <= 1'b1;
                 ex0_pc        <= s0_pc;
-                ex0_raw_inst  <= s0_raw_inst;
+                ex0_csr_addr  <= s0_inst[31:20];
                 ex0_is_rvc    <= s0_is_rvc;
                 ex0_f3        <= s0_inst[14:12];
                 ex0_csr_we    <= (s0_inst[13:12] == 2'b01) || (s0_inst[19:15] != 5'd0);
@@ -1756,10 +1573,10 @@ module zeprv_core #(
                 ex0_pred_strong <= id0_pred_strong;
                 ex0_btb_bogus   <= id0_btb_bogus;
                 ex0_pred_target <= id0_pred_target;
-                ex0_fwd1_r      <= calc_fwd_sel(s0_rs1_eff, ex0_will_wb, ex0_dec.rd, ex1_will_wb, ex1_dec.rd,
-                                              mem0_will_wb, mem0_rd, mem1_will_wb, mem1_rd);
-                ex0_fwd2_r    <= calc_fwd_sel(s0_rs2_eff, ex0_will_wb, ex0_dec.rd, ex1_will_wb, ex1_dec.rd,
-                                              mem0_will_wb, mem0_rd, mem1_will_wb, mem1_rd);
+                ex0_fwd1_r      <= id0_nxt_fwd1;
+                ex0_fwd2_r      <= id0_nxt_fwd2;
+                ex0_fwd1_ram_r  <= (id0_nxt_fwd1 == FWD_RF) && !dec0.use_pc;
+                ex0_fwd2_ram_r  <= (id0_nxt_fwd2 == FWD_RF) && !dec0.use_imm;
             end else begin
                 ex0_valid <= 1'b0;
             end
@@ -1777,8 +1594,10 @@ module zeprv_core #(
             end
         end else begin
             // Age forwarding selects cleanly while EX is stalled
-            ex0_fwd1_r <= age_fwd_sel(ex0_fwd1_r, stall_mem);
-            ex0_fwd2_r <= age_fwd_sel(ex0_fwd2_r, stall_mem);
+            ex0_fwd1_r     <= ex0_aged_fwd1;
+            ex0_fwd2_r     <= ex0_aged_fwd2;
+            ex0_fwd1_ram_r <= (ex0_aged_fwd1 == FWD_RF) && !ex0_dec.use_pc;
+            ex0_fwd2_ram_r <= (ex0_aged_fwd2 == FWD_RF) && !ex0_dec.use_imm;
             if (DUAL_ISSUE) begin
                 ex1_fwd1_r <= age_fwd_sel(ex1_fwd1_r, stall_mem);
                 ex1_fwd2_r <= age_fwd_sel(ex1_fwd2_r, stall_mem);
@@ -1786,14 +1605,13 @@ module zeprv_core #(
         end
     end
 
-    // EX -> MEM Register (when !ENABLE_BTB, alu0_res ALREADY computes link PC for JAL/JALR!)
+    // Native GW1NR-9C MUX4 for ex0_final_res (64 LUT vs 162 LUT!)
+    wire [1:0] ex0_res_sel = ex0_dec.is_csr ? 2'd3 :
+                             (ex0_use_md ? 2'd2 : ((ex0_dec.is_jal || ex0_dec.is_jalr) ? 2'd1 : 2'd0));
     logic [31:0] ex0_final_res;
-    always_comb begin
-        if (ENABLE_BTB && (ex0_dec.is_jal || ex0_dec.is_jalr)) ex0_final_res = ex0_link_pc;
-        else if (ex0_dec.is_csr)                               ex0_final_res = csr_rdata;
-        else if (ex0_use_md)                                   ex0_final_res = md_res;
-        else                                                   ex0_final_res = alu0_res;
-    end
+    gw_mux4 #(.W(32)) u_ex0_res_mux (
+        .sel(ex0_res_sel), .d0(alu0_res), .d1(ex0_link_pc), .d2(md_res), .d3(csr_rdata), .y(ex0_final_res)
+    );
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1811,6 +1629,7 @@ module zeprv_core #(
             mem0_store_misalign <= 1'b0;
             mem0_f3             <= 3'd0;
             mem0_addr_lo        <= 2'd0;
+            mem0_wb_sel         <= 2'd0;
             mem0_pc             <= 32'd0;
             mem0_va             <= 32'd0;
             mem1_valid          <= 1'b0;
@@ -1838,6 +1657,8 @@ module zeprv_core #(
                 mem0_store_misalign <= ex0_store_misalign;
                 mem0_f3             <= ex0_f3;
                 mem0_addr_lo        <= ex0_lsu_addr[1:0];
+                mem0_wb_sel         <= ex0_dec.is_load ? ((ex0_f3[1:0] == 2'b00) ? 2'd1 : ((ex0_f3[1:0] == 2'b01) ? 2'd2 : 2'd3))
+                                                       : (ex0_dec.is_amo ? 2'd3 : 2'd0);
                 mem0_pc             <= ex0_pc;
                 mem0_va             <= ex0_lsu_addr;
             end else begin
@@ -1870,7 +1691,7 @@ module zeprv_core #(
             wb0_rd_we      <= mem0_rd_we;
             wb0_no_instret <= mem0_no_instret;
             wb0_rd         <= mem0_rd;
-            wb0_wdata <= (mem0_is_load || mem0_is_amo) ? wb0_load_formatted : mem0_alu_res;
+            wb0_wdata <= wb0_wdata_nxt;
 
             wb1_valid <= DUAL_ISSUE && mem1_valid;
             wb1_rd_we <= DUAL_ISSUE && mem1_rd_we;
@@ -1878,4 +1699,151 @@ module zeprv_core #(
             wb1_wdata <= mem1_res;
         end
     end
+
+`ifdef SIMULATION
+    // =========================================================================
+    // Simulation-Only Closed-Loop CPI Stack Profiler & Dynamic Trace Telemetry
+    // (100% guarded by `ifdef SIMULATION -> ZERO synthesis/FPGA impact!)
+    // =========================================================================
+    logic        sim_tr_valid     /* verilator public_flat_rd */;
+    logic [31:0] sim_tr_pc        /* verilator public_flat_rd */;
+    logic [31:0] sim_tr_mem_va    /* verilator public_flat_rd */;
+    logic [31:0] sim_tr_br_tgt    /* verilator public_flat_rd */;
+    logic [15:0] sim_tr_flags     /* verilator public_flat_rd */;
+    logic [4:0]  sim_tr_rd        /* verilator public_flat_rd */;
+    logic [4:0]  sim_tr_rs1       /* verilator public_flat_rd */;
+    logic [4:0]  sim_tr_rs2       /* verilator public_flat_rd */;
+    logic [4:0]  sim_tr_shamt     /* verilator public_flat_rd */;
+    logic [1:0]  sim_tr_priv      /* verilator public_flat_rd */;
+    logic [31:0] sim_tr_satp      /* verilator public_flat_rd */;
+
+    logic [31:0] sim_m0_br_tgt;
+    logic [15:0] sim_m0_flags;
+    logic [4:0]  sim_m0_rs1, sim_m0_rs2, sim_m0_shamt;
+
+    logic [63:0] sim_cyc_total         /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_retire        /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_dc_wt_write   /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_dc_rd_miss    /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_dc_hit_oh     /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_tlb_ptw       /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_fence_i       /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_muldiv        /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_shift         /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_csr           /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_load_use      /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_ic_miss_xip   /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_ic_miss_ram   /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_br_trap_flush /* verilator public_flat_rd */;
+    logic [63:0] sim_cyc_fe_other      /* verilator public_flat_rd */;
+
+    logic [2:0]  sim_redir_bub;
+
+    wire [15:0] sim_ex0_flags_w = {
+        (ex0_dec.rd_we && (ex0_dec.rd != 5'd0)),          // [15] rd_we
+        (ex0_dec.is_mret || ex0_dec.is_sret),             // [14] xret
+        ex0_dec.is_csr,                                   // [13] csr
+        ex0_dec.is_sfence,                                // [12] sfence
+        ex0_dec.is_fence_i,                               // [11] fence_i
+        ex0_is_shift,                                     // [10] shift
+        (ex0_dec.is_muldiv &&  ex0_f3[2]),                // [9]  div/rem
+        (ex0_dec.is_muldiv && !ex0_f3[2]),                // [8]  mul
+        ex0_take_br,                                      // [7]  br_taken
+        ex0_dec.is_jalr,                                  // [6]  jalr
+        ex0_dec.is_jal,                                   // [5]  jal
+        ex0_dec.is_branch,                                // [4]  branch
+        ex0_dec.is_amo,                                   // [3]  amo
+        ex0_dec.is_store,                                 // [2]  store
+        ex0_dec.is_load,                                  // [1]  load
+        ex0_is_rvc                                        // [0]  rvc
+    };
+
+    wire sim_ic_is_miss = (u_icache.state == 3'd4) || (u_icache.state == 3'd5) ||
+                          (u_icache.state == 3'd6) || (u_icache.state == 3'd7);
+    wire sim_ic_is_xip  = (itlb_pa[31:22] == 10'h080); // 0x2000_0000..0x203F_FFFF
+    wire sim_dc_is_wt   = (u_dcache.state == 5'd10) || (u_dcache.state == 5'd11); // DC_WR_REQ/WAIT
+    wire sim_dc_is_rdm  = (u_dcache.state == 5'd5) || (u_dcache.state == 5'd6) ||
+                          (u_dcache.state == 5'd7) || (u_dcache.state == 5'd8) ||
+                          (u_dcache.state == 5'd9) || (u_dcache.state == 5'd12) ||
+                          (u_dcache.state == 5'd13); // EVICT/REFILL/UC
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sim_tr_valid <= 1'b0;
+            sim_tr_pc <= 32'd0; sim_tr_mem_va <= 32'd0; sim_tr_br_tgt <= 32'd0;
+            sim_tr_flags <= 16'd0; sim_tr_rd <= 5'd0; sim_tr_rs1 <= 5'd0; sim_tr_rs2 <= 5'd0;
+            sim_tr_shamt <= 5'd0; sim_tr_priv <= 2'd3; sim_tr_satp <= 32'd0;
+            sim_m0_br_tgt <= 32'd0; sim_m0_flags <= 16'd0;
+            sim_m0_rs1 <= 5'd0; sim_m0_rs2 <= 5'd0; sim_m0_shamt <= 5'd0;
+            sim_cyc_total <= 64'd0; sim_cyc_retire <= 64'd0;
+            sim_cyc_dc_wt_write <= 64'd0; sim_cyc_dc_rd_miss <= 64'd0;
+            sim_cyc_dc_hit_oh <= 64'd0; sim_cyc_tlb_ptw <= 64'd0;
+            sim_cyc_fence_i <= 64'd0; sim_cyc_muldiv <= 64'd0;
+            sim_cyc_shift <= 64'd0; sim_cyc_csr <= 64'd0;
+            sim_cyc_load_use <= 64'd0; sim_cyc_ic_miss_xip <= 64'd0;
+            sim_cyc_ic_miss_ram <= 64'd0; sim_cyc_br_trap_flush <= 64'd0;
+            sim_cyc_fe_other <= 64'd0; sim_redir_bub <= 3'd0;
+        end else begin
+            // Shadow EX0 -> MEM0 metadata
+            if (!stall_mem && !mem0_trap_fire) begin
+                if (ex0_eff_valid && !ex0_btb_bogus && !ex0_trap_fire &&
+                    !(ex0_use_md && !md_done) && !(ex0_dec.is_csr && !csr_done)) begin
+                    sim_m0_br_tgt <= ex0_actual_target;
+                    sim_m0_flags  <= sim_ex0_flags_w;
+                    sim_m0_rs1    <= ex0_dec.rs1;
+                    sim_m0_rs2    <= ex0_dec.rs2;
+                    sim_m0_shamt  <= alu0_b[4:0];
+                end
+            end
+
+            // Emit retired instruction record on MEM0 -> WB0 commit
+            if (mem0_valid && !stall_mem && !mem0_trap_fire) begin
+                sim_tr_valid  <= 1'b1;
+                sim_tr_pc     <= mem0_pc;
+                sim_tr_mem_va <= mem0_va;
+                sim_tr_br_tgt <= sim_m0_br_tgt;
+                sim_tr_flags  <= sim_m0_flags;
+                sim_tr_rd     <= mem0_rd;
+                sim_tr_rs1    <= sim_m0_rs1;
+                sim_tr_rs2    <= sim_m0_rs2;
+                sim_tr_shamt  <= sim_m0_shamt;
+                sim_tr_priv   <= priv;
+                sim_tr_satp   <= satp;
+            end else begin
+                sim_tr_valid  <= 1'b0;
+            end
+
+            if (redirect_r)             sim_redir_bub <= 3'd4;
+            else if (sim_redir_bub != 0 && !sim_ic_is_miss && !stall_mem) sim_redir_bub <= sim_redir_bub - 3'd1;
+
+            // Closed-loop cycle attribution (100% sum == sim_cyc_total)
+            sim_cyc_total <= sim_cyc_total + 64'd1;
+            if (mem0_valid && !stall_mem && !mem0_trap_fire) begin
+                sim_cyc_retire <= sim_cyc_retire + 64'd1;
+            end else if (stall_mem) begin
+                if (dc_ptw_busy)                      sim_cyc_tlb_ptw     <= sim_cyc_tlb_ptw + 64'd1;
+                else if (fence_i_busy)                sim_cyc_fence_i     <= sim_cyc_fence_i + 64'd1;
+                else if (mem0_wait_dc && sim_dc_is_wt)  sim_cyc_dc_wt_write <= sim_cyc_dc_wt_write + 64'd1;
+                else if (mem0_wait_dc && sim_dc_is_rdm) sim_cyc_dc_rd_miss  <= sim_cyc_dc_rd_miss + 64'd1;
+                else                                  sim_cyc_dc_hit_oh   <= sim_cyc_dc_hit_oh + 64'd1;
+            end else if (stall_ex) begin
+                if (ex0_eff_valid && ex0_use_md && !md_done) begin
+                    if (ex0_is_shift) sim_cyc_shift  <= sim_cyc_shift + 64'd1;
+                    else              sim_cyc_muldiv <= sim_cyc_muldiv + 64'd1;
+                end else begin
+                    sim_cyc_csr <= sim_cyc_csr + 64'd1;
+                end
+            end else if (id0_valid && !s0_can_issue) begin
+                sim_cyc_load_use <= sim_cyc_load_use + 64'd1;
+            end else if (sim_ic_is_miss) begin
+                if (sim_ic_is_xip) sim_cyc_ic_miss_xip <= sim_cyc_ic_miss_xip + 64'd1;
+                else               sim_cyc_ic_miss_ram <= sim_cyc_ic_miss_ram + 64'd1;
+            end else if (mem0_trap_fire || redirect_r || sim_redir_bub != 3'd0) begin
+                sim_cyc_br_trap_flush <= sim_cyc_br_trap_flush + 64'd1;
+            end else begin
+                sim_cyc_fe_other <= sim_cyc_fe_other + 64'd1;
+            end
+        end
+    end
+`endif
 endmodule

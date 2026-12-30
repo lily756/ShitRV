@@ -10,8 +10,7 @@
 //   - Dual Independent Displays: HDMI 640x480@60 (/dev/fb0) + 1.14" ST7789 IPS (/dev/fb1)
 module zeprv_tangnano9k_top #(
     parameter bit    DUAL_ISSUE            = 1'b0,
-    parameter bit    ENABLE_BTB            = 1'b0,
-    parameter bit    ENABLE_EXT_QSPI_PSRAM = 1'b1,
+    parameter bit    ENABLE_BTB            = 1'b1,
     parameter int    SYS_CLK_HZ            = 36_000_000,
     parameter string BOOTROM_HEX           = "/Users/akira/zeprv/sw/bootrom/bootrom.hex"
 ) (
@@ -25,11 +24,11 @@ module zeprv_tangnano9k_top #(
     output logic        uart0_tx,
     input  logic        uart0_rx,
 
-    // 32 Mbit P25Q32U SPI Flash (MSPI pins 59..62, 0x3B Dual-Output XIP)
+    // 32 Mbit P25Q32H SPI Flash (MSPI pins 59..62, 0xBB Dual-I/O CRM XIP)
     output logic        flash_sclk,
     output logic        flash_cs_n,
     inout  wire         flash_io0,
-    input  logic        flash_io1,
+    inout  wire         flash_io1,
 
     // Onboard TF Card Slot (SPI Mode, Pins 36..39)
     output logic        sd_sclk,
@@ -50,15 +49,8 @@ module zeprv_tangnano9k_top #(
     output logic        lcd_dc,
     output logic        lcd_rst_n,
 
-    // Header GPIO & Advanced Timer 4-Ch PWM
+    // Header GPIO
     inout  wire  [1:0]  ext_gpio,
-    output logic [3:0]  pwm_out,
-
-    // External 32 MB 4x ESP-PSRAM64H (2-Rank x 8-bit Dual-QPI, 11 3.3V pins)
-    output logic        qpsram_clk,
-    output logic        qpsram_ce0_n,
-    output logic        qpsram_ce1_n,
-    inout  wire  [7:0]  qpsram_io,
 
     // Dedicated GW1NR-9C SiP 64 Mbit PSRAM Ports (auto-placed by Gowin P&R!)
     output wire  [1:0]  O_psram_ck,
@@ -71,26 +63,29 @@ module zeprv_tangnano9k_top #(
     // -------------------------------------------------------------------------
     // 1. Power-On Reset + Dual rPLL Clocking (27 MHz -> 72/36 MHz & 126/25.2 MHz)
     // -------------------------------------------------------------------------
+    // 2-FF synchronizer on external async push-button btn_s1_n before POR counter!
+    logic [1:0] btn_s1_sync = 2'b00;
     logic [7:0] por_cnt = 8'd0;
     always_ff @(posedge xtal_27m) begin
-        if (!btn_s1_n) por_cnt <= 8'd0;
+        btn_s1_sync <= {btn_s1_sync[0], btn_s1_n};
+        if (!btn_s1_sync[1]) por_cnt <= 8'd0;
         else if (por_cnt != 8'hFF) por_cnt <= por_cnt + 8'd1;
     end
-    wire por_rst_n = (por_cnt == 8'hFF) & btn_s1_n;
+    wire por_rst_n = (por_cnt == 8'hFF) & btn_s1_sync[1];
 
-    logic clk_144m, clk_mem_72m, pll0_lock;
+    logic clk_mem, clk_mem_p, pll0_lock;
     logic clk_tmds_5x, clk_pix, pll1_lock;
-    logic sys_clk; // Driven directly by PSRAM_HS clk_out (= memory_clk / 2 = 36 MHz!)
+    logic sys_clk; // Driven directly by PSRAM_HS clk_out (= memory_clk / 2 = 49.5 MHz!)
 
     rPLL #(
         .FCLKIN         ("27"),
         .DYN_IDIV_SEL   ("false"),
-        .IDIV_SEL       (2),         // /3 -> 9 MHz PFD
+        .IDIV_SEL       (2),         // /3 -> 9.0 MHz PFD
         .DYN_FBDIV_SEL  ("false"),
-        .FBDIV_SEL      (7),         // *8 -> 72 MHz CLKOUT (direct HCLK to PSRAM_HS!)
+        .FBDIV_SEL      (7),         // *8 -> 72.000 MHz CLKOUT (PSRAM_HS & 0xBB Flash XIP!)
         .DYN_ODIV_SEL   ("false"),
-        .ODIV_SEL       (8),         // VCO = 576 MHz
-        .PSDA_SEL       ("0000"),
+        .ODIV_SEL       (8),         // VCO = 576 MHz (dead-center 400..1000 MHz!)
+        .PSDA_SEL       ("0100"),    // CLKOUTP = +90 deg phase shift (3.472 ns) for 4-phase Flash RX!
         .DYN_DA_EN      ("false"),
         .DUTYDA_SEL     ("1000"),
         .CLKOUT_FT_DIR  (1'b1),
@@ -106,10 +101,10 @@ module zeprv_tangnano9k_top #(
         .CLKOUTD3_SRC   ("CLKOUT"),
         .DEVICE         ("GW1NR-9C")
     ) u_pll0 (
-        .CLKOUT   (clk_mem_72m),
+        .CLKOUT   (clk_mem),
         .LOCK     (pll0_lock),
-        .CLKOUTP  (),
-        .CLKOUTD  (clk_144m),
+        .CLKOUTP  (clk_mem_p),
+        .CLKOUTD  (),
         .CLKOUTD3 (),
         .RESET    (~por_rst_n),
         .RESET_P  (1'b0),
@@ -186,7 +181,7 @@ module zeprv_tangnano9k_top #(
 
     PSRAM_Memory_Interface_HS_Top u_psram_hs (
         .clk             (xtal_27m),
-        .memory_clk      (clk_mem_72m),
+        .memory_clk      (clk_mem),
         .pll_lock        (pll0_lock),
         .rst_n           (por_rst_n),
         .O_psram_ck      (O_psram_ck),
@@ -222,30 +217,25 @@ module zeprv_tangnano9k_top #(
     wire pix_rst_n = rst_pix_sync[2];
 
     // -------------------------------------------------------------------------
-    // 3. Bidirectional IOBUFs (Flash IO0, 4x ESP-PSRAM64H IO[7:0], Ext GPIO)
+    // 3. Bidirectional IOBUFs (Flash IO0/IO1 Dual-I/O, Ext GPIO)
     // -------------------------------------------------------------------------
-    logic       flash_io0_o, flash_io0_oe, flash_io0_i;
+    logic flash_io0_o, flash_io0_oe, flash_io0_i;
+    logic flash_io1_o, flash_io1_oe, flash_io1_i;
     IOBUF u_iobuf_flash_io0 (
         .O   (flash_io0_i),
         .IO  (flash_io0),
         .I   (flash_io0_o),
         .OEN (~flash_io0_oe)
     );
-
-    logic [7:0] qpsram_io_o, qpsram_io_oe, qpsram_io_i;
-    genvar gi;
-    generate
-        for (gi = 0; gi < 8; gi++) begin : g_qpsram_io
-            IOBUF u_iobuf_qpsram (
-                .O   (qpsram_io_i[gi]),
-                .IO  (qpsram_io[gi]),
-                .I   (qpsram_io_o[gi]),
-                .OEN (~qpsram_io_oe[gi])
-            );
-        end
-    endgenerate
+    IOBUF u_iobuf_flash_io1 (
+        .O   (flash_io1_i),
+        .IO  (flash_io1),
+        .I   (flash_io1_o),
+        .OEN (~flash_io1_oe)
+    );
 
     logic [15:0] gpio_out, gpio_oe, gpio_in;
+    genvar gi;
     generate
         for (gi = 0; gi < 2; gi++) begin : g_ext_gpio
             IOBUF u_iobuf_gpio (
@@ -277,12 +267,13 @@ module zeprv_tangnano9k_top #(
     zeprv_soc #(
         .DUAL_ISSUE            (DUAL_ISSUE),
         .ENABLE_BTB            (ENABLE_BTB),
-        .ENABLE_EXT_QSPI_PSRAM (ENABLE_EXT_QSPI_PSRAM),
         .SYS_CLK_HZ            (SYS_CLK_HZ),
         .BOOTROM_HEX           (BOOTROM_HEX)
     ) u_soc (
         .sys_clk               (sys_clk),
         .sys_rst_n             (sys_rst_n),
+        .clk_mem               (clk_mem),
+        .clk_mem_p             (clk_mem_p),
         .pix_clk               (clk_pix),
         .pix_rst_n             (pix_rst_n),
 
@@ -296,7 +287,9 @@ module zeprv_tangnano9k_top #(
         .flash_io0_o           (flash_io0_o),
         .flash_io0_oe          (flash_io0_oe),
         .flash_io0_i           (flash_io0_i),
-        .flash_io1_i           (flash_io1),
+        .flash_io1_o           (flash_io1_o),
+        .flash_io1_oe          (flash_io1_oe),
+        .flash_io1_i           (flash_io1_i),
 
         .sd_sclk_o             (sd_sclk),
         .sd_mosi_o             (sd_mosi),
@@ -319,8 +312,6 @@ module zeprv_tangnano9k_top #(
         .gpio_out_o            (gpio_out),
         .gpio_oe_o             (gpio_oe),
         .gpio_in_i             (gpio_in),
-        .pwm_out_o             (pwm_out),
-        .cap_in_i              (gpio_in[7:6]),
 
         .psram_init_calib_i    (psram_init_calib),
         .psram_cmd_rdy_i       (psram_cmd_rdy),
@@ -331,13 +322,6 @@ module zeprv_tangnano9k_top #(
         .psram_data_mask_o     (psram_data_mask),
         .psram_rd_data_i       (psram_rd_data),
         .psram_rd_data_valid_i (psram_rd_data_valid),
-
-        .qpsram_clk_o          (qpsram_clk),
-        .qpsram_ce0_n_o        (qpsram_ce0_n),
-        .qpsram_ce1_n_o        (qpsram_ce1_n),
-        .qpsram_io_o           (qpsram_io_o),
-        .qpsram_io_oe          (qpsram_io_oe),
-        .qpsram_io_i           (qpsram_io_i),
 
         .jtag_tck_i            (jtag_tck),
         .jtag_tdi_i            (jtag_tdi),

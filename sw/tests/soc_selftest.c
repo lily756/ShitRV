@@ -104,15 +104,19 @@ void selftest_main(void) {
         puts_u("\r\n");
     }
 
-    /* 3. AdvTimer PWM + Counter check */
-    REG32(ZEP_ADV_TIMER_BASE + 0x04) = 0;    /* PSC=0 */
-    REG32(ZEP_ADV_TIMER_BASE + 0x08) = 100;  /* ARR=100 */
-    REG32(ZEP_ADV_TIMER_BASE + 0x10) = 50;   /* CCR0=50 (50% duty) */
-    REG32(ZEP_ADV_TIMER_BASE + 0x00) = 0x03; /* EN | MOE */
-    uint32_t t1 = REG32(ZEP_ADV_TIMER_BASE + 0x0C);
-    for (volatile int d = 0; d < 20; d++) {}
-    uint32_t t2 = REG32(ZEP_ADV_TIMER_BASE + 0x0C);
-    puts_u((t1 != t2) ? "[3/5] AdvTimer 4-ch PWM PASS!\r\n" : "[FAIL] Timer!\r\n");
+    /* 3. CLINT mtime + UART 16550A THRE IRQ / PLIC pending check */
+    uint32_t t1 = REG32(ZEP_CLINT_BASE + 0xBFF8u);
+    for (volatile int d = 0; d < 200; d++) {}
+    uint32_t t2 = REG32(ZEP_CLINT_BASE + 0xBFF8u);
+    /* Verify spec-compliant NS16550A THRE interrupt latch clears on IIR read */
+    while (!(REG32(UART_LSR) & 0x40u)) {}
+    REG32(ZEP_UART0_BASE + 0x04) = 0x02u; /* Enable THRE IRQ */
+    uint32_t iir1 = REG32(ZEP_UART0_BASE + 0x08) & 0x0Fu;
+    uint32_t iir2 = REG32(ZEP_UART0_BASE + 0x08) & 0x0Fu;
+    REG32(ZEP_UART0_BASE + 0x04) = 0x00u; /* Disable THRE IRQ */
+    puts_u((t1 != t2 && iir1 == 0x02u && iir2 == 0x01u)
+           ? "[3/5] CLINT mtime + UART0 THRE IRQ Latch PASS!\r\n"
+           : "[FAIL] CLINT/UART IRQ!\r\n");
 
     /* 4. TF Card SPI1 SDv2 Init + Block 0 Read */
     REG32(SD_BAUD) = 1; /* Fast sim clock */
